@@ -4,7 +4,7 @@ Every number here is recorded with the exact command, commit hash, machine, and 
 
 ## Environment (M3 runs)
 
-M4 failover runs have their own environment block under [M4: failover](#m4-failover).
+M4 failover runs and M5 metrics runs have their own environment blocks under [M4: failover](#m4-failover) and [M5: metrics](#m5-metrics).
 
 | | |
 |---|---|
@@ -37,6 +37,9 @@ Environment commands: `git rev-parse HEAD`, `go version`, `sysctl -n machdep.cpu
 | Failover control, retry off: failed requests | 39 of 60000 (3–5 per run, all 502) | `RETRY=off make failover-test` | `282bc6c` | Apple M1 Pro | 2026-11-25 |
 | Failover control, retry off: downtime | median 65.070 ms, max 112.125 ms | same | `282bc6c` | Apple M1 Pro | 2026-11-25 |
 | Failover control, retry off: detection | median 74.982 ms, max 124.980 ms | same | `282bc6c` | Apple M1 Pro | 2026-11-25 |
+| Routing decision p99 (`lb_routing_decision_seconds`, Select only), 1000 rps, N=5, incl. one backend kill + restart | falls in the ≤ 2.5 µs bucket (resolution (1 µs, 2.5 µs]): steady state, full run, and exact over all 60000 requests (99.4133% ≤ 2.5 µs) | `make metrics-test` | `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
+| Metrics on the request path: allocs/op before → after M5 (`BenchmarkHandler` owner-up / owner-down / retry) | 32 → 32 / 32 → 32 / 49 → 49 | `go test -run='^$' -bench=BenchmarkHandler -benchmem -count=5 ./internal/proxy` | `b90524a` vs `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
+| `BenchmarkHandler` ns/op median, before → after M5, default GC (owner-up) | 5056.0 → 6136.0 (+1080.0); cause unproven, see M5 section | same | `b90524a` vs `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
 
 How to read these numbers:
 
@@ -294,4 +297,425 @@ Failure breakdown for the control, from vegeta's per-request results (`bench/out
 30 (502, '502 Bad Gateway', 'latency<500ms')
 9 (502, '502 Bad Gateway', 'latency>=500ms')
 total 39
+```
+
+
+## M5: metrics
+
+### Environment (M5 runs)
+
+| | |
+|---|---|
+| Commit | `d7d3c8e01a2dd4b80e060cca22826530d3abdd30` ("M5: metrics + observability"), clean tree (the script records `dirty=no`) |
+| Machine | Apple M1 Pro, 10 CPUs, 17179869184 bytes RAM (16 GiB) |
+| OS | macOS 26.6.2 (build 25G83) |
+| Go | go1.25.5 darwin/arm64 |
+| Docker | Docker version 29.9.3, build 5457199 (Docker Desktop), Prometheus `prom/prometheus:v3.5.0` scraping `lb:9100` every 5 s |
+| Load generator | vegeta v12.12.0 (installed to a temp dir, not in go.mod), same host as Docker |
+| Date | 2026-11-25. `make down` at 22:37:27 UTC, then `make metrics-test` (load started at unix 1795646257 = 22:37:37 UTC). Benchmarks from 22:39:28 UTC |
+
+Commands, run one after the other from the repo root:
+
+```
+make down            # fresh LB and Prometheus processes, so /metrics counters cover only this run
+make metrics-test    # bench/metrics.sh with defaults
+```
+
+Procedure (`bench/metrics.sh` defaults):
+- **Load:** vegeta at 1000 rps for 60 s, cycling over 100 fixed `X-Session-Id` keys.
+- **Disruption:** `docker kill backend3` at t=25 s, `docker compose start backend3` at t=40 s. This makes the transition, failover, retry and gauge metrics move.
+- **Queries:** 15 s after the load ends, the script queries Prometheus with an explicit `time=` and saves every raw API response.
+- **Verdict:** `bench/promstat` reads the cumulative bucket counts and reports the smallest bucket holding ≥ 99% of observations. It fails unless that bucket's upper bound is < 1 ms.
+
+### Results
+
+| | Value |
+|---|---|
+| Routing decision p99, steady state (before the kill) | **falls in the ≤ 2.5 µs bucket** (resolution: (1 µs, 2.5 µs]); 99.4801% of observations ≤ 2.5 µs, 95.7608% ≤ 1 µs |
+| Routing decision p99, full run (including kill and restart) | **falls in the ≤ 2.5 µs bucket** (resolution: (1 µs, 2.5 µs]); 99.4320% ≤ 2.5 µs, 95.3403% ≤ 1 µs |
+| Routing decision p99, exact, from the LB's own histogram (all 60000 requests) | **falls in the ≤ 2.5 µs bucket**: 59648 of 60000 (99.4133%) ≤ 2.5 µs, 57043 (95.0717%) ≤ 1 µs, all 60000 ≤ 100 µs |
+| Your exact query, `histogram_quantile(0.99, sum(rate(lb_routing_decision_seconds_bucket[1m])) by (le))` at load end | `0.0000023416202346041052`. This is Prometheus' linear interpolation inside the (1 µs, 2.5 µs] bucket, **not** a measured 2.342 µs |
+| SPEC M5 target "p99 < 1 ms" | met: the p99 bucket's upper bound (2.5 µs) is < 1 ms |
+| Client requests (vegeta) | 60000, 100.00% success, all 200 |
+| `sum(lb_requests_total)` / `lb_routing_decision_seconds_count` | 60000 / 60000 |
+| Upstream attempts (`sum(lb_upstream_duration_seconds_count)`) | 60003 = 60000 requests + 3 retries (b3: 7802 attempts, 7799 responses) |
+| `lb_retries_total` / `lb_failovers_total` | 3 / 2998 |
+| `lb_backend_state_transitions_total{backend="b3"}` | UP→SUSPECT 1, SUSPECT→DOWN 1, DOWN→RECOVERING 1, RECOVERING→UP 1 |
+| `lb_passive_reports_dropped_total` | 0 |
+
+How to read these numbers:
+
+- **Bucket, not value.** The histogram can only say that p99 is somewhere in (1 µs, 2.5 µs]. Quote it as "p99 routing decision ≤ 2.5 µs (histogram bucket)". Don't quote 2.3 µs: that figure comes from `histogram_quantile` interpolating linearly inside the bucket.
+- **What is timed.** Only `Selector.Select`: ring lookup plus the clockwise walk. Session-key extraction, the snapshot load, the retry selection and all upstream time are outside the two clock reads (ARCHITECTURE.md, "Metrics (M5)"). This is not end-to-end latency. vegeta's client-side end-to-end p99 for the same run was 2.946 ms, on one shared host.
+- **The windows Prometheus actually had.** `make down` also restarted Prometheus, and its first scrape of this LB landed at t0+9.32 s. That was after the load had started, and the counter already read 8555 (samples below). So:
+  - the "steady" `[19s]` window ending at t=24 s contains samples at 9.32, 14.32 and 19.32 s. It measures [9.3 s, 19.3 s] (all backends UP, before the kill), extrapolated by Prometheus to 18998 observations;
+  - the "full" `[60s]` window contains samples from 9.32 to 59.32 s. It measures [9.3 s, 59.3 s], extrapolated to 53179;
+  - your `[1m]` query uses the same samples.
+  Both verdicts are ratios over the samples present, so they are valid for those intervals. The exact whole-run figure is the LB's own histogram in `/metrics`, a fresh process that served only this load (60000 = vegeta's count), and it lands in the same bucket. `bench/metrics.sh` should wait for a first scrape before starting load (open item in CLAUDE.md).
+- **Scope.** One machine, all containers on Docker Desktop, 5 backends (N=5), GETs only. Routing cost grows slowly with N (M3 benchmarks: about 57 ns at N=5 vs 73 ns at N=50 for the lookup alone).
+- **Resume wording should match what was measured.** For example: "routing decision p99 ≤ 2.5 µs (Prometheus histogram bucket) at 1000 rps over 5 backends, including a backend kill and recovery". Don't give it as an exact microsecond value or as end-to-end latency.
+
+### Allocation check: `BenchmarkHandler`, before and after M5
+
+`BenchmarkHandler` (`internal/proxy/bench_test.go`) measures the full request path in-process: session key, Select, ReverseProxy, a stub RoundTripper with a canned response, and response copy into an `httptest.ResponseRecorder`. "Before" is `b90524a` (the M4 tree) with the same file, changed only for the pre-M5 signatures: `Select` had 2 results, `NewHandler` had 4 parameters. "After" is `d7d3c8e`. Before and after were run alternately, twice each, with `-count=5`:
+
+```
+go test -run='^$' -bench=BenchmarkHandler -benchmem -count=5 ./internal/proxy
+GOGC=400 go test -run='^$' -bench=BenchmarkHandler/owner-up -benchmem -count=5 ./internal/proxy
+go test -run='^$' -bench=BenchmarkRequestPath -benchmem -count=5 ./internal/metrics
+```
+
+| Mode | allocs/op before → after | B/op before → after | ns/op median before → after (10 runs each) |
+|---|---|---|---|
+| owner-up | 32 → **32** | 35953 → 35954 | 5056.0 → 6136.0 (+1080.0) |
+| owner-down (failover walk) | 32 → **32** | 35953 → 35954 | 5174.0 → 6003.0 (+829.0) |
+| retry (dial error, second attempt) | 49 → **49** | 37577 → 37578 | 6354.5 → 7412.0 (+1057.5) |
+| owner-up, `GOGC=400` (5 runs each) | 32 → **32** | 35939 → 35939 | 3090.0 → 3511.0 (+421.0) |
+| Metric work alone (`BenchmarkRequestPath`: 4 clock reads, 2 histogram observations, 1 counter add) | 0 | 0 | 188.6–196.9 ns/op |
+
+How to read these numbers:
+
+- **Zero new allocations.** allocs/op is identical in every mode. B/op rose by 1 byte per request with no new allocation. This is most likely the pooled `attemptWriter` gaining a pointer field: it is reallocated only when the `sync.Pool` is cleared at GC, so its cost averages out to under 1 byte per request.
+- **The time cost is not explained.** The added work costs about 190 ns per request when measured alone. The full-path benchmark is 829–1080 ns slower (median) at default GC and 421 ns slower at `GOGC=400`. A gap that shrinks when GC runs less often suggests a GC effect of this benchmark's very small heap, but that is **unproven** (open item in CLAUDE.md, to profile in M8).
+- These ns/op figures come from an in-process microbenchmark with a stub upstream. They are not LB latency and must not be quoted as such.
+
+### Raw output: `make metrics-test`
+
+`bench/out/metrics-20261125T223727Z/env.txt`:
+
+```
+date_utc=2026-11-25T22:37:37Z
+commit=d7d3c8e01a2dd4b80e060cca22826530d3abdd30 dirty=no
+rate=1000 duration=60s keys=100 kill=backend3@25s restart@40s steady=[5s,24s] vegeta=v12.12.0
+go=go version go1.25.5 darwin/arm64
+docker=Docker version 29.9.3, build 5457199
+prometheus=prom/prometheus:v3.5.0
+machine=Apple M1 Pro cpus=10
+t0=1795646257 end=1795646317 kill_at=1795646282 restart_at=1795646297
+```
+
+`bench/out/metrics-20261125T223727Z/vegeta-report.txt`:
+
+```
+Requests      [total, rate, throughput]         60000, 1000.02, 1000.01
+Duration      [total, attack, wait]             59.999s, 59.999s, 488.375µs
+Latencies     [min, mean, 50, 90, 95, 99, max]  289.375µs, 644.858µs, 536.259µs, 753.1µs, 976.279µs, 2.946ms, 34.088ms
+Bytes In      [total, mean]                     1980000, 33.00
+Bytes Out     [total, mean]                     0, 0.00
+Success       [ratio]                           100.00%
+Status Codes  [code:count]                      200:60000  
+Error Set:
+```
+
+`bench/out/metrics-20261125T223727Z/queries.txt` (file name, evaluation `time=`, PromQL):
+
+```
+p99-full-1m.json @ 1795646317
+  histogram_quantile(0.99, sum(rate(lb_routing_decision_seconds_bucket[1m])) by (le))
+buckets-full.json @ 1795646317
+  sum(increase(lb_routing_decision_seconds_bucket[60s])) by (le)
+p99-steady.json @ 1795646281
+  histogram_quantile(0.99, sum(rate(lb_routing_decision_seconds_bucket[19s])) by (le))
+buckets-steady.json @ 1795646281
+  sum(increase(lb_routing_decision_seconds_bucket[19s])) by (le)
+```
+
+`bench/out/metrics-20261125T223727Z/verdict.txt`:
+
+```
+## steady state: t=[5s, 24s] before the kill, all backends UP
+[steady] p99 falls in the ≤ 2.5µs bucket (bucket resolution: (1µs, 2.5µs]); 18899 of 18998 observations (99.4801%) are ≤ 2.5µs
+[steady] cumulative buckets:
+[steady]   le=1µs             18193  (95.7608%)
+[steady]   le=2.5µs           18899  (99.4801%)
+[steady]   le=5µs             18977  (99.8900%)
+[steady]   le=10µs            18987  (99.9400%)
+[steady]   le=25µs            18996  (99.9900%)
+[steady]   le=50µs            18996  (99.9900%)
+[steady]   le=100µs           18998  (100.0000%)
+[steady]   le=250µs           18998  (100.0000%)
+[steady]   le=500µs           18998  (100.0000%)
+[steady]   le=1ms             18998  (100.0000%)
+[steady]   le=2.5ms           18998  (100.0000%)
+[steady]   le=5ms             18998  (100.0000%)
+[steady]   le=+Inf            18998  (100.0000%)
+[steady] histogram_quantile returned 0.000002306370967741936 (= 2.306µs). This is Prometheus' linear interpolation inside a bucket, not an exact value.
+
+## full run: t=[0s, 60s], includes kill of backend3 at 25s and restart at 40s
+[full] p99 falls in the ≤ 2.5µs bucket (bucket resolution: (1µs, 2.5µs]); 52877 of 53179 observations (99.4320%) are ≤ 2.5µs
+[full] cumulative buckets:
+[full]   le=1µs             50701  (95.3403%)
+[full]   le=2.5µs           52877  (99.4320%)
+[full]   le=5µs             53121  (99.8900%)
+[full]   le=10µs            53141  (99.9280%)
+[full]   le=25µs            53167  (99.9780%)
+[full]   le=50µs            53174  (99.9900%)
+[full]   le=100µs           53179  (100.0000%)
+[full]   le=250µs           53179  (100.0000%)
+[full]   le=500µs           53179  (100.0000%)
+[full]   le=1ms             53179  (100.0000%)
+[full]   le=2.5ms           53179  (100.0000%)
+[full]   le=5ms             53179  (100.0000%)
+[full]   le=+Inf            53179  (100.0000%)
+[full, rate[1m] at load end] histogram_quantile returned 0.0000023416202346041052 (= 2.342µs). This is Prometheus' linear interpolation inside a bucket, not an exact value.
+```
+
+Raw Prometheus API responses:
+
+`p99-steady.json`
+```json
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1795646281,"0.000002306370967741936"]}]}}
+```
+
+`p99-full-1m.json`
+```json
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1795646317,"0.0000023416202346041052"]}]}}
+```
+
+`buckets-steady.json`
+```json
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{"le":"1e-06"},"value":[1795646281,"18192.742177346794"]},{"metric":{"le":"2.5e-06"},"value":[1795646281,"18899.33020093972"]},{"metric":{"le":"5e-06"},"value":[1795646281,"18977.206837948615"]},{"metric":{"le":"1e-05"},"value":[1795646281,"18986.703988803358"]},{"metric":{"le":"2.5e-05"},"value":[1795646281,"18996.201139658104"]},{"metric":{"le":"5e-05"},"value":[1795646281,"18996.201139658104"]},{"metric":{"le":"0.0001"},"value":[1795646281,"18998.10056982905"]},{"metric":{"le":"0.00025"},"value":[1795646281,"18998.10056982905"]},{"metric":{"le":"0.0005"},"value":[1795646281,"18998.10056982905"]},{"metric":{"le":"0.001"},"value":[1795646281,"18998.10056982905"]},{"metric":{"le":"0.0025"},"value":[1795646281,"18998.10056982905"]},{"metric":{"le":"0.005"},"value":[1795646281,"18998.10056982905"]},{"metric":{"le":"+Inf"},"value":[1795646281,"18998.10056982905"]}]}}
+```
+
+`buckets-full.json`
+```json
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{"le":"1e-06"},"value":[1795646317,"50701.137401007916"]},{"metric":{"le":"2.5e-06"},"value":[1795646317,"52877.09710823134"]},{"metric":{"le":"5e-06"},"value":[1795646317,"53120.64294056475"]},{"metric":{"le":"1e-05"},"value":[1795646317,"53140.849800015996"]},{"metric":{"le":"2.5e-05"},"value":[1795646317,"53167.43777297816"]},{"metric":{"le":"5e-05"},"value":[1795646317,"53173.818886489076"]},{"metric":{"le":"0.0001"},"value":[1795646317,"53179.136481081514"]},{"metric":{"le":"0.00025"},"value":[1795646317,"53179.136481081514"]},{"metric":{"le":"0.0005"},"value":[1795646317,"53179.136481081514"]},{"metric":{"le":"0.001"},"value":[1795646317,"53179.136481081514"]},{"metric":{"le":"0.0025"},"value":[1795646317,"53179.136481081514"]},{"metric":{"le":"0.005"},"value":[1795646317,"53179.136481081514"]},{"metric":{"le":"+Inf"},"value":[1795646317,"53179.136481081514"]}]}}
+```
+
+Prometheus' stored samples of the routing counter, showing the first scrape at t0+9.32 s (t0 = 1795646257). Queried afterwards with `curl -G localhost:9090/api/v1/query --data-urlencode 'query=lb_routing_decision_seconds_count[60s]' --data-urlencode time=1795646317`:
+
+```json
+{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"lb_routing_decision_seconds_count","instance":"lb:9100","job":"lb"},"values":[[1795646266.320,"8555"],[1795646271.324,"13558"],[1795646276.323,"18557"],[1795646281.324,"23558"],[1795646286.324,"28558"],[1795646291.324,"33558"],[1795646296.324,"38557"],[1795646301.324,"43558"],[1795646306.323,"48557"],[1795646311.324,"53558"],[1795646316.324,"58558"]]}]}}
+```
+
+`bench/out/metrics-20261125T223727Z/metrics-lb.txt`: the `lb_` lines of `/metrics`, scraped 15 s after load end. To keep this short, two groups of lines are left out: the 81 zero-valued `lb_requests_total` series (17 pre-created codes × 5 backends, minus the 5 non-zero `200` series, plus `{backend="none",code="503"}` at 0), and the upstream bucket lines of every backend except b3. The full file is in `bench/out/` (gitignored).
+
+```
+# HELP lb_backend_state Health state: 0=UP 1=SUSPECT 2=DOWN 3=RECOVERING.
+# TYPE lb_backend_state gauge
+lb_backend_state{backend="b1"} 0
+lb_backend_state{backend="b2"} 0
+lb_backend_state{backend="b3"} 0
+lb_backend_state{backend="b4"} 0
+lb_backend_state{backend="b5"} 0
+# HELP lb_backend_state_transitions_total Health state changes.
+# TYPE lb_backend_state_transitions_total counter
+lb_backend_state_transitions_total{backend="b3",from="DOWN",to="RECOVERING"} 1
+lb_backend_state_transitions_total{backend="b3",from="RECOVERING",to="UP"} 1
+lb_backend_state_transitions_total{backend="b3",from="SUSPECT",to="DOWN"} 1
+lb_backend_state_transitions_total{backend="b3",from="UP",to="SUSPECT"} 1
+# HELP lb_backend_up 1 if the backend is routable (UP or SUSPECT), else 0.
+# TYPE lb_backend_up gauge
+lb_backend_up{backend="b1"} 1
+lb_backend_up{backend="b2"} 1
+lb_backend_up{backend="b3"} 1
+lb_backend_up{backend="b4"} 1
+lb_backend_up{backend="b5"} 1
+# HELP lb_failovers_total Requests whose selection skipped the key's owner because it was not routable (DOWN or RECOVERING).
+# TYPE lb_failovers_total counter
+lb_failovers_total 2998
+# HELP lb_passive_reports_dropped_total Passive failure reports dropped because the health checker's channel was full.
+# TYPE lb_passive_reports_dropped_total counter
+lb_passive_reports_dropped_total 0
+# HELP lb_requests_total Client requests, by the backend that produced the response (none: no backend available) and the status code sent to the client. One per request; a retried request counts once, under the second backend.
+# TYPE lb_requests_total counter
+lb_requests_total{backend="b1",code="200"} 15833
+lb_requests_total{backend="b2",code="200"} 12501
+lb_requests_total{backend="b3",code="200"} 7799
+lb_requests_total{backend="b4",code="200"} 12666
+lb_requests_total{backend="b5",code="200"} 11201
+# HELP lb_retries_total Second attempts dispatched after a dial-phase error on the first attempt.
+# TYPE lb_retries_total counter
+lb_retries_total 3
+# HELP lb_routing_decision_seconds Duration of the initial backend selection (ring lookup + walk) only; excludes session-key extraction and upstream time.
+# TYPE lb_routing_decision_seconds histogram
+lb_routing_decision_seconds_bucket{le="1e-06"} 57043
+lb_routing_decision_seconds_bucket{le="2.5e-06"} 59648
+lb_routing_decision_seconds_bucket{le="5e-06"} 59936
+lb_routing_decision_seconds_bucket{le="1e-05"} 59958
+lb_routing_decision_seconds_bucket{le="2.5e-05"} 59988
+lb_routing_decision_seconds_bucket{le="5e-05"} 59995
+lb_routing_decision_seconds_bucket{le="0.0001"} 60000
+lb_routing_decision_seconds_bucket{le="0.00025"} 60000
+lb_routing_decision_seconds_bucket{le="0.0005"} 60000
+lb_routing_decision_seconds_bucket{le="0.001"} 60000
+lb_routing_decision_seconds_bucket{le="0.0025"} 60000
+lb_routing_decision_seconds_bucket{le="0.005"} 60000
+lb_routing_decision_seconds_bucket{le="+Inf"} 60000
+lb_routing_decision_seconds_sum 0.03255539100000093
+lb_routing_decision_seconds_count 60000
+# HELP lb_upstream_duration_seconds Per upstream attempt: time from RoundTrip start (including dial) to response headers or error. Excludes body streaming.
+# TYPE lb_upstream_duration_seconds histogram
+lb_upstream_duration_seconds_sum{backend="b1"} 2.500325288999991
+lb_upstream_duration_seconds_count{backend="b1"} 15833
+lb_upstream_duration_seconds_sum{backend="b2"} 2.021785956999998
+lb_upstream_duration_seconds_count{backend="b2"} 12501
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.0001"} 475
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.00025"} 7435
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.0005"} 7693
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.001"} 7762
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.0025"} 7796
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.005"} 7799
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.01"} 7802
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.025"} 7802
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.05"} 7802
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.1"} 7802
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.25"} 7802
+lb_upstream_duration_seconds_bucket{backend="b3",le="0.5"} 7802
+lb_upstream_duration_seconds_bucket{backend="b3",le="1"} 7802
+lb_upstream_duration_seconds_bucket{backend="b3",le="2.5"} 7802
+lb_upstream_duration_seconds_bucket{backend="b3",le="5"} 7802
+lb_upstream_duration_seconds_bucket{backend="b3",le="+Inf"} 7802
+lb_upstream_duration_seconds_sum{backend="b3"} 1.2643261369999999
+lb_upstream_duration_seconds_count{backend="b3"} 7802
+lb_upstream_duration_seconds_sum{backend="b4"} 2.0348484579999924
+lb_upstream_duration_seconds_count{backend="b4"} 12666
+lb_upstream_duration_seconds_sum{backend="b5"} 1.8347236519999996
+lb_upstream_duration_seconds_count{backend="b5"} 11201
+```
+
+`bench/out/metrics-20261125T223727Z/backends.json`:
+
+```
+[{"id":"b1","state":"UP"},{"id":"b2","state":"UP"},{"id":"b3","state":"UP"},{"id":"b4","state":"UP"},{"id":"b5","state":"UP"}]
+```
+
+### Raw output: benchmarks
+
+Before (`b90524a` + adapted `bench_test.go`), pass 1:
+
+```
+goos: darwin
+goarch: arm64
+pkg: github.com/zhengyicoding/load_balancer/internal/proxy
+cpu: Apple M1 Pro
+BenchmarkHandler/owner-up-10         	  252466	      5149 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  209923	      4964 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  236206	      5077 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  239131	      4928 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  240646	      5162 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  238766	      5148 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  247650	      5056 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  239184	      5200 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  227480	      5254 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  196113	      5333 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/retry-10            	  176961	      6412 ns/op	   37577 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  189254	      6354 ns/op	   37577 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  191602	      6299 ns/op	   37577 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  163250	      6687 ns/op	   37577 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  190063	      6450 ns/op	   37577 B/op	      49 allocs/op
+```
+
+After (`d7d3c8e`), pass 1:
+
+```
+goos: darwin
+goarch: arm64
+pkg: github.com/zhengyicoding/load_balancer/internal/proxy
+cpu: Apple M1 Pro
+BenchmarkHandler/owner-up-10         	  203230	      5895 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  211068	      6170 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  190173	      6139 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  212926	      5866 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  209229	      6344 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  193876	      6021 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  209590	      6135 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  196628	      5855 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  211279	      5898 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  204573	      6028 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/retry-10            	  158070	      7687 ns/op	   37578 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  167737	      7318 ns/op	   37578 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  161474	      7410 ns/op	   37578 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  151156	      7414 ns/op	   37578 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  160666	      7734 ns/op	   37578 B/op	      49 allocs/op
+```
+
+Before, pass 2:
+
+```
+goos: darwin
+goarch: arm64
+pkg: github.com/zhengyicoding/load_balancer/internal/proxy
+cpu: Apple M1 Pro
+BenchmarkHandler/owner-up-10         	  200432	      5068 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  239776	      5044 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  241735	      5005 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  244729	      5015 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  223077	      5367 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  248314	      4969 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  241383	      5221 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  219651	      5325 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  251170	      5018 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  236940	      5103 ns/op	   35953 B/op	      32 allocs/op
+BenchmarkHandler/retry-10            	  187731	      6256 ns/op	   37577 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  196654	      6145 ns/op	   37577 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  188749	      6386 ns/op	   37577 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  194426	      6201 ns/op	   37577 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  194881	      6355 ns/op	   37577 B/op	      49 allocs/op
+```
+
+After, pass 2:
+
+```
+goos: darwin
+goarch: arm64
+pkg: github.com/zhengyicoding/load_balancer/internal/proxy
+cpu: Apple M1 Pro
+BenchmarkHandler/owner-up-10         	  164809	      6395 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  202845	      6099 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  209254	      6133 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  191648	      6157 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  204607	      5767 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  181820	      5884 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  202624	      6015 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  207118	      5844 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  205832	      6100 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/owner-down-10       	  202383	      5991 ns/op	   35954 B/op	      32 allocs/op
+BenchmarkHandler/retry-10            	  166874	      7461 ns/op	   37578 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  167251	      7898 ns/op	   37578 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  152628	      7410 ns/op	   37578 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  165360	      7312 ns/op	   37578 B/op	      49 allocs/op
+BenchmarkHandler/retry-10            	  157767	      7345 ns/op	   37578 B/op	      49 allocs/op
+```
+
+`GOGC=400`, before:
+
+```
+goos: darwin
+goarch: arm64
+pkg: github.com/zhengyicoding/load_balancer/internal/proxy
+cpu: Apple M1 Pro
+BenchmarkHandler/owner-up-10         	  395314	      3084 ns/op	   35939 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  419512	      2985 ns/op	   35939 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  400677	      3090 ns/op	   35939 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  375996	      3278 ns/op	   35939 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  395737	      3119 ns/op	   35939 B/op	      32 allocs/op
+```
+
+`GOGC=400`, after:
+
+```
+goos: darwin
+goarch: arm64
+pkg: github.com/zhengyicoding/load_balancer/internal/proxy
+cpu: Apple M1 Pro
+BenchmarkHandler/owner-up-10         	  314721	      5061 ns/op	   35939 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  363760	      3405 ns/op	   35939 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  349576	      3542 ns/op	   35939 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  366759	      3397 ns/op	   35939 B/op	      32 allocs/op
+BenchmarkHandler/owner-up-10         	  342715	      3511 ns/op	   35939 B/op	      32 allocs/op
+```
+
+`BenchmarkRequestPath` (`d7d3c8e`):
+
+```
+goos: darwin
+goarch: arm64
+pkg: github.com/zhengyicoding/load_balancer/internal/metrics
+cpu: Apple M1 Pro
+BenchmarkRequestPath-10    	 6107317	       196.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRequestPath-10    	 6103156	       195.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRequestPath-10    	 6225208	       190.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRequestPath-10    	 6379622	       188.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRequestPath-10    	 6404494	       189.6 ns/op	       0 B/op	       0 allocs/op
 ```
