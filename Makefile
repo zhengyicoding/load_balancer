@@ -18,11 +18,13 @@ lint:
 	go vet ./...
 	GOTOOLCHAIN=local go run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
 
+COMPOSE ?= docker compose -f deploy/docker/docker-compose.yml
+
 up:
-	@echo "make up: not implemented until M2" >&2; exit 1
+	$(COMPOSE) up -d --build --wait
 
 down:
-	@echo "make down: not implemented until M2" >&2; exit 1
+	$(COMPOSE) down --remove-orphans
 
 tla:
 	@echo "make tla: not implemented until M7" >&2; exit 1

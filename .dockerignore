@@ -1,0 +1,11 @@
+.git
+.github
+bin/
+tla/
+docs/
+deploy/
+bench/
+*.md
+tla2tools.jar
+*.tfstate*
+.terraform/

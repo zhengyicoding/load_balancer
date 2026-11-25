@@ -27,6 +27,11 @@ backends:
   - {id: a, addr: 'localhost:9001'}
   - {id: b, addr: '[::1]:9002'}
 `, ""},
+		{"dns hostname addr", "backends:\n  - {id: a, addr: 'backend1:9000'}\n", ""},
+		{"dotted dns hostname addr", "backends:\n  - {id: a, addr: 'backend-1.internal:9000'}\n", ""},
+		{"metrics_listen override", "metrics_listen: '127.0.0.1:9200'\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"bad metrics_listen", "metrics_listen: nope\nbackends:\n  - {id: a, addr: 'h:1'}\n", "metrics_listen"},
+		{"metrics_listen equals listen", "listen: ':8080'\nmetrics_listen: ':8080'\nbackends:\n  - {id: a, addr: 'h:1'}\n", "must differ"},
 		{"empty file", "", "at least one backend"},
 		{"no backends", "listen: ':8080'\n", "at least one backend"},
 		{"unknown field", "bogus: 1\nbackends:\n  - {id: a, addr: 'h:1'}\n", "bogus"},
@@ -79,6 +84,7 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 		got, want any
 	}{
 		{"listen default", cfg.Listen, ":8080"},
+		{"metrics_listen default", cfg.MetricsListen, ":9100"},
 		{"debug default", cfg.Debug, false},
 		{"dial default", cfg.Proxy.DialTimeout, 500 * time.Millisecond},
 		{"header default", cfg.Proxy.ResponseHeaderTimeout, 5 * time.Second},

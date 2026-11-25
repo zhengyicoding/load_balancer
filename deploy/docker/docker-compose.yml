@@ -1,0 +1,75 @@
+name: lb
+
+x-backend: &backend
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+    args:
+      CMD: backend
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9000/healthz"]
+    interval: 2s
+    timeout: 2s
+    retries: 10
+  restart: unless-stopped
+
+services:
+  backend1:
+    <<: *backend
+    environment:
+      BACKEND_ID: b1
+
+  backend2:
+    <<: *backend
+    environment:
+      BACKEND_ID: b2
+
+  backend3:
+    <<: *backend
+    environment:
+      BACKEND_ID: b3
+
+  backend4:
+    <<: *backend
+    environment:
+      BACKEND_ID: b4
+
+  backend5:
+    <<: *backend
+    environment:
+      BACKEND_ID: b5
+
+  lb:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+      args:
+        CMD: lb
+    command: ["-config", "/etc/lb/lb.yaml"]
+    volumes:
+      - ./lb.yaml:/etc/lb/lb.yaml:ro
+    ports:
+      - "8080:8080"
+      - "127.0.0.1:9100:9100" # metrics, localhost only (debugging)
+    depends_on:
+      backend1: {condition: service_healthy}
+      backend2: {condition: service_healthy}
+      backend3: {condition: service_healthy}
+      backend4: {condition: service_healthy}
+      backend5: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9100/metrics"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      lb: {condition: service_healthy}
+    restart: unless-stopped

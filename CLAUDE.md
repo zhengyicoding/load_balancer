@@ -11,7 +11,9 @@ This is a Go (1.22+) HTTP layer-7 load balancer built milestone by milestone (M0
 ## Progress
 
 - M0 complete (staticcheck v0.7.0, Go 1.25.x in CI). CI green on `main`.
-- M1 implemented (config, pool, round-robin proxy, `cmd/backend`, `cmd/lb`); `make lint test` passes locally. Not yet committed or CI-verified.
+- M1 complete (config, pool, round-robin proxy, `cmd/backend`, `cmd/lb`), committed.
+- M2 implemented, not yet committed or CI-verified: `deploy/docker/` (one parameterized `Dockerfile` with `ARG CMD=lb|backend`, `docker-compose.yml`, `lb.yaml`, `prometheus.yml`), `make up`/`down`, and a minimal `/metrics` listener (`metrics_listen`, default `:9100`, default registry only; LB collectors are M5). Compose publishes 8080, 9090, and `127.0.0.1:9100`; backends are unpublished.
+- **Minimum Go version is 1.25.0** (`go.mod` was 1.22). `client_golang` v1.24.0 requires it; v1.25.0 needs Go 1.26 and was not used because local and CI are on 1.25.x. Don't bump `client_golang` past v1.24.x until CI's Go is raised.
 
 ## Commands
 

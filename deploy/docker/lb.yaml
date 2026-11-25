@@ -1,0 +1,15 @@
+# LB config for the compose environment. Backends are addressed by service name.
+listen: ":8080"
+metrics_listen: ":9100"
+debug: false
+proxy:
+  dial_timeout: 500ms
+  response_header_timeout: 5s
+  max_idle_conns_per_host: 100
+  shutdown_timeout: 10s
+backends:
+  - {id: b1, addr: "backend1:9000"}
+  - {id: b2, addr: "backend2:9000"}
+  - {id: b3, addr: "backend3:9000"}
+  - {id: b4, addr: "backend4:9000"}
+  - {id: b5, addr: "backend5:9000"}

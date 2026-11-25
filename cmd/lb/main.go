@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/zhengyicoding/load_balancer/internal/config"
+	"github.com/zhengyicoding/load_balancer/internal/metrics"
 	"github.com/zhengyicoding/load_balancer/internal/pool"
 	"github.com/zhengyicoding/load_balancer/internal/proxy"
 )
@@ -35,11 +36,33 @@ func main() {
 		log.Fatalf("lb: %v", err)
 	}
 
+	mln, err := net.Listen("tcp", cfg.MetricsListen)
+	if err != nil {
+		log.Fatalf("lb: metrics: %v", err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	log.Printf("lb listening on %s with %d backends (debug=%v)", ln.Addr(), len(cfg.Backends), cfg.Debug)
-	if err := proxy.Serve(ctx, ln, handler, cfg.Proxy.ShutdownTimeout); err != nil {
+	// Metrics run on their own listener and mux, off the request path. If either
+	// server fails, cancel the other so the process exits instead of half-running.
+	merr := make(chan error, 1)
+	go func() {
+		err := proxy.Serve(ctx, mln, metrics.Mux(), cfg.Proxy.ShutdownTimeout)
+		cancel()
+		merr <- err
+	}()
+
+	log.Printf("lb listening on %s (metrics on %s) with %d backends (debug=%v)",
+		ln.Addr(), mln.Addr(), len(cfg.Backends), cfg.Debug)
+	err = proxy.Serve(ctx, ln, handler, cfg.Proxy.ShutdownTimeout)
+	cancel()
+	if me := <-merr; err == nil {
+		err = me
+	}
+	if err != nil {
 		log.Fatalf("lb: %v", err)
 	}
 	tr.CloseIdleConnections()

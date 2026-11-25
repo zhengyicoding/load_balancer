@@ -30,10 +30,11 @@ type Proxy struct {
 
 // Config is the top-level LB configuration.
 type Config struct {
-	Listen   string    `yaml:"listen"`
-	Debug    bool      `yaml:"debug"` // enables the X-Backend-ID response header
-	Proxy    Proxy     `yaml:"proxy"`
-	Backends []Backend `yaml:"backends"`
+	Listen        string    `yaml:"listen"`
+	MetricsListen string    `yaml:"metrics_listen"` // Prometheus /metrics listener
+	Debug         bool      `yaml:"debug"`          // enables the X-Backend-ID response header
+	Proxy         Proxy     `yaml:"proxy"`
+	Backends      []Backend `yaml:"backends"`
 }
 
 // Minimum idle connections per host required by SPEC.md §4.1.
@@ -42,7 +43,8 @@ const minMaxIdleConnsPerHost = 100
 // Default returns a Config with defaults applied and no backends.
 func Default() Config {
 	return Config{
-		Listen: ":8080",
+		Listen:        ":8080",
+		MetricsListen: ":9100",
 		Proxy: Proxy{
 			DialTimeout:           500 * time.Millisecond,
 			ResponseHeaderTimeout: 5 * time.Second,
@@ -82,6 +84,11 @@ func (c *Config) Validate() error {
 
 	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
 		add("listen %q: %v", c.Listen, err)
+	}
+	if _, _, err := net.SplitHostPort(c.MetricsListen); err != nil {
+		add("metrics_listen %q: %v", c.MetricsListen, err)
+	} else if c.MetricsListen == c.Listen {
+		add("metrics_listen must differ from listen (%q)", c.Listen)
 	}
 	if c.Proxy.DialTimeout <= 0 {
 		add("proxy.dial_timeout must be > 0")
