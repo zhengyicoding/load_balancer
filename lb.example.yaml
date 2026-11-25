@@ -20,6 +20,14 @@ health: # active probes; thresholds (2 fails → DOWN, 3 OKs → UP, 3 passive i
 retry: # one retry on dial errors (refused, dial timeout, DNS), only for these methods and bodyless requests
   enabled: true
   methods: [GET, HEAD, PUT, DELETE, OPTIONS]
+discovery: # where membership comes from; only backends hot-reload, other fields need a restart
+  provider: static # static: this file's backends, re-read every interval (by content hash) | ec2
+  interval: 2s # default 2s for static, 10s for ec2
+  # ec2: # with provider: ec2 (backends must then be empty)
+  #   region: us-east-1
+  #   pool: main # instances tagged lb-pool=main, state running
+  #   port: 9000 # on each instance's private IP
+  #   timeout: 5s # per DescribeInstances sweep, < interval
 backends:
   - id: b1
     addr: 127.0.0.1:9001

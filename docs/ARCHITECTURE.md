@@ -87,7 +87,7 @@ Why nothing was sent:
 - After 4 s it runs `docker kill` on one backend and checks that the restart policy did not restart it.
 - `bench/failoverstat` computes, from vegeta's per-request results, the time from kill to the send time of the last failed request. It also checks that keys on the killed backend move to exactly one survivor and stay there, and that no other key moves.
 - **Detection time.** A watcher polls `/debug/backends` every 10 ms (`POLL_INTERVAL`) from just before the kill. It records the time from the kill to the first response showing the backend DOWN. That is an upper bound: the real transition happened at most one poll interval plus one poll round trip earlier.
-- **Negative control.** `RETRY=off make failover-test` runs the same procedure with the LB on `deploy/docker/lb.retry-off.yaml`, selected through the `LB_CONFIG` compose variable. That file is identical to `lb.yaml` except for `retry.enabled: false`, and a config test enforces this. With retry off, failures during failover reach the client, so every run must report failed requests and non-zero downtime. Zero means the measurement is broken. The script also checks the running LB's startup banner for the expected `retry=` value.
+- **Negative control.** `RETRY=off make failover-test` runs the same procedure with the LB on `deploy/docker/lb/lb.retry-off.yaml`, selected through the `LB_CONFIG` compose variable. That file is identical to `lb.yaml` except for `retry.enabled: false`, and a config test enforces this. With retry off, failures during failover reach the client, so every run must report failed requests and non-zero downtime. Zero means the measurement is broken. The script also checks the running LB's startup banner for the expected `retry=` value.
 - Over 10 runs (backend1..5, twice) it prints median and max downtime and detection time. Measured numbers live only in `docs/RESULTS.md`.
 
 ## Metrics (M5)
@@ -105,6 +105,11 @@ All collectors live in `internal/metrics` and are served from the LB's own regis
 | `lb_failovers_total` | counter | Requests whose initial Select skipped the key's ring owner (or, for round robin, the rotation's slot) because it was **not routable**. This is a routing-level event driven by the health view, before any attempt is made. |
 | `lb_retries_total` | counter | Second attempts actually **dispatched** after a dial-phase error on the first attempt. This is a request-level event driven by a real failure. A retry that finds no second backend is not counted (it is the `{<first>,502}` case above). One request can count in both counters. |
 | `lb_passive_reports_dropped_total` | counter | `Checker.Dropped()`: passive reports dropped because the 1024-slot channel was full. |
+| `lb_discovery_errors_total` | counter `{provider,reason}` | (M6) Rejected discovery polls; the last good membership stays in effect. `reason`: `read` (static file unreadable, e.g. missing), `parse` (static YAML decode or validation error), `api` (EC2 call failed, timed out, or returned an unusable list), `empty` (EC2 call succeeded but matched no usable instance), `build` (the checker could not build the snapshot). Counted on every rejected poll, so a file left broken keeps counting every 2 s. |
+| `lb_discovery_last_ok` | gauge `{provider}` | (M6) `1` if the latest poll gave a usable list, else `0`. |
+| `lb_discovery_last_success_timestamp_seconds` | gauge `{provider}` | (M6) Unix time of the latest usable poll. `time() - this` is the age of the membership. |
+| `lb_discovery_membership_changes_total` | counter | (M6) Membership changes the checker applied (each one a new ring). A poll with an unchanged list adds nothing. |
+| `lb_discovery_backends` | gauge | (M6) Backends in the current membership, in any health state. |
 
 **Exactly one `lb_requests_total` increment per request.** There are three recording sites, and they are mutually exclusive:
 1. `ModifyResponse`, for a request that got an upstream response. It **always returns nil**. A non-nil return would make ReverseProxy also call `ErrorHandler`, which would count a second time as a 502. `TestModifyResponseNeverErrors` pins this, and every row of `TestMetricDefinitions` asserts `sum(lb_requests_total) == 1` (the "502 passthrough" row would read 2).
@@ -150,3 +155,55 @@ h.routing.Observe(time.Since(t0).Seconds())    // clock read 2, before the error
   - **Full run**, `[0, 60 s]`, plus the exact `histogram_quantile(0.99, sum(rate(lb_routing_decision_seconds_bucket[1m])) by (le))` at load end.
 - It also saves the raw `/metrics`.
 - `bench/promstat` turns the bucket counts into the bucket verdict and fails unless the p99 bucket's upper bound is < 1 ms.
+
+## Discovery (M6)
+
+**Providers produce lists; the checker writes snapshots.** `internal/discovery` has two providers. Both only produce a *desired membership*, a `[]config.Backend`, and hand it to a `discovery.Sink`. In the LB the sink is `health.Checker.SetMembership`, a blocking send on a channel that the checker's `Run` loop selects on together with probe results and passive reports. The checker is still the only goroutine that calls `pool.Store`, so a membership change can never race a health transition.
+
+```mermaid
+flowchart LR
+    S[static: lb.yaml every 2 s] -- "[]config.Backend" --> C
+    E[ec2: DescribeInstances every 10 s] -- "[]config.Backend" --> C
+    C[health.Checker.Run<br/>single writer] -- Build = proxy.NewSnapshot --> N[new ring + handlers]
+    C -- "WithHealth(h), then Store" --> P[(pool snapshot)]
+    C -- after Store --> M[metrics: ForgetBackend / SetState]
+    C -- start / stop --> PR[per-backend probers]
+```
+
+**Applying a membership (`Checker.applyMembership`).**
+1. `discovery.Diff(current, desired)` compares by ID and ignores order. It returns added, removed and changed (same ID, different addr). If all three are empty, nothing happens. No build and no store, so the snapshot pointer is unchanged.
+2. `Build(desired)` (`proxy.NewSnapshot`) makes the new ring and per-backend handlers. If it fails, the current snapshot stays, the error is logged and counted (`reason="build"`).
+3. Health is set **before** the store. Unchanged backends keep their whole tracker (state, probe counters, passive window), so a SUSPECT backend with one failed probe still goes DOWN on the next failure. Added backends start RECOVERING. `NewSnapshot`'s all-UP health is never published, so a new backend is never routable before it passes 3 probes.
+4. One `Store(built.WithHealth(h))`.
+5. Probers: removed and changed backends' probers are cancelled. Added and changed backends get a new prober with a new generation number, and **its first probe runs immediately** instead of after a jittered interval. Probe results carry the generation, and the writer drops results from an old generation, so an in-flight probe of an old address can never count toward the new one.
+6. After the store: `OnRemove` → `metrics.ForgetBackend` for removed IDs (the M5 contract), `OnAdd` → `SetState(RECOVERING)` for added and changed IDs, `OnMembership` → the change counter and backend gauge.
+
+**Ring reuse.** Health-only swaps (`Checker.publish`) still use `WithHealth`, which keeps the same `Backends` slice and `Ring` pointer. Only `applyMembership` builds a ring. Tests check both.
+
+**Same ID, new address: a new backend for health, the same series for metrics.** The old health belief describes a different host, so carrying UP over could route traffic to an address nobody has probed. The backend therefore restarts as RECOVERING with a new prober, like an add. Its metric series are **not** forgotten: `ForBackend(id)` returns handles to the same series, and the new handler already holds them. Calling `ForgetBackend` after the store would delete exactly the series the new handler writes to, and its counts would stop being exported. Only the state gauges are reset. No transition is counted, because UP → RECOVERING is not an edge of the state machine.
+
+**Removed backends and in-flight requests.** A request already dispatched holds the old snapshot's `Backend.Handler`, which still proxies to the removed address, so it completes normally (`TestRemovedBackendFinishesInFlight`). Its passive reports name an ID the checker no longer knows, and they are ignored. Its metric increments hit deleted handles and are lost, which is harmless. Idle keep-alive connections to the removed host close through the transport's `IdleConnTimeout` (90 s). `CloseIdleConnections` is not called, because it would drop the pools to every host.
+
+**Static provider.** `discovery.Static` re-reads the file the LB started with every `discovery.interval` (default 2 s).
+- **Content hash, not mtime.** Each poll reads the whole file and takes its SHA-256. A change is a different hash. mtime is not used: it can have one-second granularity, copy tools can preserve it, and a replacement file can carry an older one. The file is a few hundred bytes, so reading it every 2 s costs nothing.
+- **Invalid file keeps the last good membership.** A read error (including a missing file mid-rename) counts `reason="read"`. A YAML or validation error (`config.Parse`: unknown fields, duplicate IDs, an empty backends list, ...) counts `reason="parse"`. Both set `lb_discovery_last_ok` to 0 and send nothing. **A failed read is never treated as zero backends**, and validation rejects an empty list anyway. Errors are logged once per distinct error, not every poll.
+- **Only backends hot-reload.** If any other top-level field differs from the startup config (`Config.RestartFields`), the provider logs `<fields> changed; only backends hot-reload, restart the LB to apply the rest` and applies the backends alone. The ring's vnodes, health thresholds and retry settings stay at their startup values.
+
+**Why compose mounts the config directory, not the file.** A single-file bind mount (`./lb.yaml:/etc/lb/lb.yaml`) binds the file's *inode* at container start. Editors (vim, VS Code), `sed -i` and every atomic writer save by writing a temp file and `rename`-ing it over the old name, which creates a new inode. The container keeps the old inode, so the LB would read stale content forever, and hot reload would silently do nothing. A directory mount (`${LB_CONFIG_DIR:-./lb}:/etc/lb:ro`) binds the directory instead, so every `open` resolves the name again and sees the new file. The tracked configs therefore live in `deploy/docker/lb/`. `LB_CONFIG` picks the file in that directory, and `bench/discovery.sh` points `LB_CONFIG_DIR` at a scratch copy so tracked files are never edited.
+
+**EC2 provider.** `discovery.EC2` calls `DescribeInstances` every 10 s, through a one-method interface (`DescribeInstancesAPI`; `*ec2.Client` satisfies it, tests use a mock).
+- Filters: `tag:lb-pool=<pool>` and `instance-state-name=running`, with the state re-checked on the client. All pages are read through the SDK paginator. Backend ID = instance ID, addr = private IP + `discovery.ec2.port`. Instances without a private IP are skipped and logged. The list is sorted by ID.
+- A sweep has a deadline (`discovery.ec2.timeout`, default 5 s, must be less than the interval). **An API error or timeout keeps the last good membership** (`reason="api"`, logged as a warning).
+- **A successful but empty result also keeps the last good membership** (`reason="empty"`, logged as a warning on every occurrence). With an ASG minimum above zero, an empty answer is almost always a wrong tag, region or IAM policy, or API eventual consistency, and applying it would drop every healthy backend at once. If the instances really are all gone, the health checker marks the stale backends DOWN within about a second, and the LB answers 503 either way.
+- At startup there is no last good membership. The LB starts with an empty snapshot (nil ring, every request gets the LB's own 503) until the first non-empty sweep. Then every instance enters as RECOVERING and serves after 3 good probes.
+- Config: `discovery: {provider: ec2, interval: 10s, ec2: {region, pool, port, timeout}}`. `backends` must be empty with ec2.
+- Modules: `aws-sdk-go-v2`, `/config`, `/service/ec2`, their `aws-sdk-go-v2/*` internals, and `github.com/aws/smithy-go` (AWS-owned, required by the SDK). Nothing else.
+
+**Acceptance run.** `make discovery-test` runs `bench/discovery.sh`. `backend6` (`b6`) runs in compose but is not in `lb/lb.yaml`. Under 500 rps over 1000 session keys, each run replaces the config by rename: add b6 at 5 s, remove it at 17 s, write a truncated (unparseable) file at 24 s, then restore. `bench/discoverystat` measures, on one host clock:
+- **(a)** write → b6 listed in `/debug/backends` (in the ring, RECOVERING). **This is the number behind "added to the ring within 3 s".** Bound: one 2 s poll plus build time plus one 10 ms status poll.
+- **(a′)** write → b6 UP, and **(b)** write → the first request b6 answered (vegeta send time). (b) adds the 3 probes RECOVERING needs (the first immediate, then two at 500 ms ± 10%) on top of (a). It is reported separately and is not the 3 s claim.
+- Removal: write → b6 gone, and write → the last request b6 answered.
+- Failed requests per phase (all must be 0). Keys moved on the add (expected ≈ 1/(N+1)), all to b6, with 0 "unnecessary" moves between old backends. Every key back on its original owner after the removal.
+- The invalid write and the restore: `/debug/backends` unchanged for the hold period, and `lb_discovery_errors_total{reason="parse"}` increased.
+
+Measured numbers live only in `docs/RESULTS.md`.

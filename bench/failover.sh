@@ -7,7 +7,7 @@
 #
 # Usage: bench/failover.sh             (or: make failover-test)
 #        RETRY=off bench/failover.sh   negative control: same procedure with the LB
-#                                      on deploy/docker/lb.retry-off.yaml (retry
+#                                      on deploy/docker/lb/lb.retry-off.yaml (retry
 #                                      disabled). It must report failures; zero
 #                                      means the measurement is broken.
 # Env:   RETRY RUNS RATE DURATION KILL_AFTER KEYS MAX_DOWNTIME POLL_INTERVAL VEGETA_VERSION
@@ -26,6 +26,7 @@ VEGETA_VERSION=${VEGETA_VERSION:-v12.12.0} # pinned; never in go.mod
 LB_URL=${LB_URL:-http://localhost:8080}
 STATUS_URL=${STATUS_URL:-http://127.0.0.1:9100/debug/backends}
 COMPOSE=(docker compose -f deploy/docker/docker-compose.yml)
+export LB_CONFIG_DIR=./lb # the tracked configs (bench/discovery.sh uses a scratch copy)
 NBACKENDS=5
 
 case "$RETRY" in
@@ -93,7 +94,7 @@ done
 {
 	echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	echo "commit=$(git rev-parse HEAD) dirty=$([ -n "$(git status --porcelain)" ] && echo yes || echo no)"
-	echo "mode=retry-$RETRY lb_config=deploy/docker/$LB_CONFIG"
+	echo "mode=retry-$RETRY lb_config=deploy/docker/lb/$LB_CONFIG"
 	echo "runs=$RUNS rate=$RATE duration=${DURATION}s kill_after=${KILL_AFTER}s keys=$KEYS poll_interval=$POLL_INTERVAL vegeta=$VEGETA_VERSION"
 	echo "go=$(go version)"
 	echo "docker=$(docker --version)"

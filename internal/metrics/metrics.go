@@ -7,6 +7,7 @@ package metrics
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -104,7 +105,22 @@ type Metrics struct {
 	retries      prometheus.Counter
 	failovers    prometheus.Counter
 	noBackend503 prometheus.Counter // requests_total{backend="none",code="503"}
+
+	discErrors      *prometheus.CounterVec // {provider,reason}
+	discLastOK      *prometheus.GaugeVec   // {provider}
+	discLastSuccess *prometheus.GaugeVec   // {provider}
+	discChanges     prometheus.Counter
+	discBackends    prometheus.Gauge
 }
+
+// Discovery failure reasons for lb_discovery_errors_total.
+const (
+	ReasonRead  = "read"  // static: the file could not be read
+	ReasonParse = "parse" // static: YAML decode or validation failed
+	ReasonAPI   = "api"   // ec2: DescribeInstances failed or timed out
+	ReasonEmpty = "empty" // ec2: the query succeeded but matched no usable instance
+	ReasonBuild = "build" // checker: the snapshot for a new membership could not be built
+)
 
 type deletePartialMatcher interface {
 	DeletePartialMatch(prometheus.Labels) int
@@ -149,9 +165,30 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "lb_failovers_total",
 			Help: "Requests whose selection skipped the key's owner because it was not routable (DOWN or RECOVERING).",
 		}),
+		discErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lb_discovery_errors_total",
+			Help: "Discovery polls (or membership updates, reason=build) that were rejected; the last good membership stays in effect. reason: read, parse, api, empty, build.",
+		}, []string{"provider", "reason"}),
+		discLastOK: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "lb_discovery_last_ok",
+			Help: "1 if the provider's latest poll produced a usable membership list, 0 if it was rejected.",
+		}, []string{"provider"}),
+		discLastSuccess: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "lb_discovery_last_success_timestamp_seconds",
+			Help: "Unix time of the provider's latest poll that produced a usable membership list.",
+		}, []string{"provider"}),
+		discChanges: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lb_discovery_membership_changes_total",
+			Help: "Membership changes applied by the health checker (each one a new ring and snapshot).",
+		}),
+		discBackends: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "lb_discovery_backends",
+			Help: "Backends in the current membership, in any health state.",
+		}),
 	}
 	m.backendVecs = []deletePartialMatcher{m.requests, m.upstream, m.up, m.state, m.transitions}
-	reg.MustRegister(m.requests, m.upstream, m.up, m.state, m.transitions, m.routing, m.retries, m.failovers)
+	reg.MustRegister(m.requests, m.upstream, m.up, m.state, m.transitions, m.routing, m.retries, m.failovers,
+		m.discErrors, m.discLastOK, m.discLastSuccess, m.discChanges, m.discBackends)
 	m.noBackend503 = m.requests.WithLabelValues(NoBackend, "503")
 	return m
 }
@@ -211,6 +248,28 @@ func (m *Metrics) ForgetBackend(id string) {
 		v.DeletePartialMatch(prometheus.Labels{"backend": id})
 	}
 }
+
+// DiscoveryError records a rejected discovery poll or membership update.
+func (m *Metrics) DiscoveryError(provider, reason string) {
+	m.discErrors.WithLabelValues(provider, reason).Inc()
+	m.discLastOK.WithLabelValues(provider).Set(0)
+}
+
+// DiscoveryOK records a poll that produced a usable membership list at t.
+func (m *Metrics) DiscoveryOK(provider string, t time.Time) {
+	m.discLastOK.WithLabelValues(provider).Set(1)
+	m.discLastSuccess.WithLabelValues(provider).Set(float64(t.UnixNano()) / 1e9)
+}
+
+// MembershipChanged records an applied membership change that left n backends.
+// It runs on the checker's writer goroutine.
+func (m *Metrics) MembershipChanged(n int) {
+	m.discChanges.Inc()
+	m.discBackends.Set(float64(n))
+}
+
+// SetBackendCount sets lb_discovery_backends (at startup).
+func (m *Metrics) SetBackendCount(n int) { m.discBackends.Set(float64(n)) }
 
 // Backend holds one backend's pre-resolved request-path handles. It is built
 // with the snapshot (proxy.NewSnapshot), never per request.

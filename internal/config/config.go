@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -65,6 +66,36 @@ type Retry struct {
 	Methods []string `yaml:"methods"` // methods that may be retried; upper case
 }
 
+// Discovery provider names accepted in discovery.provider.
+const (
+	ProviderStatic = "static"
+	ProviderEC2    = "ec2"
+)
+
+// Default discovery poll intervals (SPEC.md §4.4).
+const (
+	DefaultStaticInterval = 2 * time.Second
+	DefaultEC2Interval    = 10 * time.Second
+	DefaultEC2Timeout     = 5 * time.Second
+)
+
+// EC2 configures the EC2 tag provider.
+type EC2 struct {
+	Region  string        `yaml:"region"`
+	Pool    string        `yaml:"pool"`    // matches instances tagged lb-pool=<pool>
+	Port    int           `yaml:"port"`    // backend port on each instance's private IP
+	Timeout time.Duration `yaml:"timeout"` // per DescribeInstances sweep, < interval
+}
+
+// Discovery chooses where the backend set comes from. With static, the
+// backends list in this file is the membership and is hot-reloaded; with ec2,
+// backends must be empty and membership comes from DescribeInstances.
+type Discovery struct {
+	Provider string        `yaml:"provider"` // static (default) | ec2
+	Interval time.Duration `yaml:"interval"` // poll interval; 0 = provider default
+	EC2      EC2           `yaml:"ec2"`
+}
+
 // Config is the top-level LB configuration.
 type Config struct {
 	Listen        string    `yaml:"listen"`
@@ -75,6 +106,7 @@ type Config struct {
 	Session       Session   `yaml:"session"`
 	Health        Health    `yaml:"health"`
 	Retry         Retry     `yaml:"retry"`
+	Discovery     Discovery `yaml:"discovery"`
 	Backends      []Backend `yaml:"backends"`
 }
 
@@ -115,6 +147,10 @@ func Default() Config {
 			Enabled: true,
 			Methods: []string{"GET", "HEAD", "PUT", "DELETE", "OPTIONS"},
 		},
+		Discovery: Discovery{
+			Provider: ProviderStatic,
+			EC2:      EC2{Timeout: DefaultEC2Timeout},
+		},
 	}
 }
 
@@ -134,6 +170,14 @@ func Parse(data []byte) (*Config, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("decode config: %w", err)
+	}
+	if cfg.Discovery.Interval == 0 {
+		switch cfg.Discovery.Provider {
+		case ProviderStatic:
+			cfg.Discovery.Interval = DefaultStaticInterval
+		case ProviderEC2:
+			cfg.Discovery.Interval = DefaultEC2Interval
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -196,8 +240,33 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	if len(c.Backends) == 0 {
-		add("backends: at least one backend is required")
+	switch c.Discovery.Provider {
+	case ProviderStatic:
+		if len(c.Backends) == 0 {
+			add("backends: at least one backend is required")
+		}
+	case ProviderEC2:
+		if len(c.Backends) != 0 {
+			add("backends must be empty with discovery.provider %q (membership comes from EC2)", ProviderEC2)
+		}
+		e := c.Discovery.EC2
+		if e.Region == "" {
+			add("discovery.ec2.region is required")
+		}
+		if e.Pool == "" {
+			add("discovery.ec2.pool is required")
+		}
+		if e.Port < 1 || e.Port > 65535 {
+			add("discovery.ec2.port must be 1-65535, got %d", e.Port)
+		}
+		if e.Timeout <= 0 || e.Timeout >= c.Discovery.Interval {
+			add("discovery.ec2.timeout must be > 0 and < discovery.interval")
+		}
+	default:
+		add("discovery.provider %q: must be %q or %q", c.Discovery.Provider, ProviderStatic, ProviderEC2)
+	}
+	if c.Discovery.Interval < 0 {
+		add("discovery.interval must be > 0")
 	}
 	ids := make(map[string]struct{}, len(c.Backends))
 	addrs := make(map[string]struct{}, len(c.Backends))
@@ -219,6 +288,25 @@ func (c *Config) Validate() error {
 		addrs[b.Addr] = struct{}{}
 	}
 	return errors.Join(errs...)
+}
+
+// RestartFields returns the yaml names of the top-level fields other than
+// backends whose values differ between c and next. Only backends hot-reload;
+// a change to any of these needs a restart to take effect.
+func (c *Config) RestartFields(next *Config) []string {
+	a, b := reflect.ValueOf(*c), reflect.ValueOf(*next)
+	t := a.Type()
+	var out []string
+	for i := 0; i < t.NumField(); i++ {
+		name := strings.Split(t.Field(i).Tag.Get("yaml"), ",")[0]
+		if name == "backends" {
+			continue
+		}
+		if !reflect.DeepEqual(a.Field(i).Interface(), b.Field(i).Interface()) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func validMethod(m string) bool {

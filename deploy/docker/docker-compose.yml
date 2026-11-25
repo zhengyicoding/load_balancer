@@ -39,17 +39,28 @@ services:
     environment:
       BACKEND_ID: b5
 
+  # Not in lb/lb.yaml: bench/discovery.sh adds it to the config mid-load to
+  # test static hot-reload (M6). The LB does not depend on it.
+  backend6:
+    <<: *backend
+    environment:
+      BACKEND_ID: b6
+
   lb:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
       args:
         CMD: lb
-    command: ["-config", "/etc/lb/lb.yaml"]
+    command: ["-config", "/etc/lb/${LB_CONFIG:-lb.yaml}"]
     volumes:
-      # LB_CONFIG selects the file in this directory (default lb.yaml; the failover
-      # negative control uses lb.retry-off.yaml).
-      - ./${LB_CONFIG:-lb.yaml}:/etc/lb/lb.yaml:ro
+      # The config DIRECTORY is mounted, not the file: a single-file bind mount
+      # pins the file's inode, so a replace-by-rename (editors, atomic writers)
+      # would never be seen by the hot-reload poller. See ARCHITECTURE.md.
+      # LB_CONFIG_DIR (default ./lb) is the directory; bench/discovery.sh points
+      # it at a scratch copy. LB_CONFIG selects the file in it (default lb.yaml;
+      # the failover negative control uses lb.retry-off.yaml).
+      - ${LB_CONFIG_DIR:-./lb}:/etc/lb:ro
     ports:
       - "8080:8080"
       - "127.0.0.1:9100:9100" # metrics, localhost only (debugging)

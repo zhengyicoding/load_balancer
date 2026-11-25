@@ -34,19 +34,30 @@ func main() {
 	// ReportFailure, so the report func forwards to it once it exists. It is
 	// set before the listener opens, so no request ever sees it nil.
 	var checker *health.Checker
-	snap, err := proxy.NewSnapshot(cfg.Backends, tr, proxy.Options{
+	opts := proxy.Options{
 		Debug:   cfg.Debug,
 		VNodes:  cfg.Routing.VNodes,
 		Report:  func(id string) { checker.ReportFailure(id) },
 		Metrics: m,
-	})
+	}
+	// build is the only way snapshots with new membership are made: at
+	// startup here, and afterwards by the checker for discovery updates.
+	build := func(bs []config.Backend) (*pool.Snapshot, error) { return proxy.NewSnapshot(bs, tr, opts) }
+	// Static: the file's backends, all UP. EC2: empty until the first sweep.
+	snap, err := build(cfg.Backends)
 	if err != nil {
 		log.Fatalf("lb: %v", err)
 	}
 	p := pool.New(snap)
 	checker = health.New(p, cfg.Health)
 	m.InitStates(snap)
+	m.SetBackendCount(len(snap.Backends))
 	checker.OnTransition = m.Transition
+	checker.Build = build
+	checker.OnAdd = m.SetState
+	checker.OnRemove = m.ForgetBackend
+	checker.OnMembership = m.MembershipChanged
+	checker.OnRejected = func(error) { m.DiscoveryError(cfg.Discovery.Provider, metrics.ReasonBuild) }
 	m.RegisterDropped(checker.Dropped)
 
 	var sel proxy.Selector = proxy.HashRing{}
@@ -74,6 +85,14 @@ func main() {
 	hdone := make(chan struct{})
 	go func() { checker.Run(ctx); close(hdone) }()
 
+	// Discovery only produces membership lists and sends them to the checker.
+	runDiscovery, err := newDiscovery(ctx, *cfgPath, cfg, checker, m)
+	if err != nil {
+		log.Fatalf("lb: discovery: %v", err)
+	}
+	ddone := make(chan struct{})
+	go func() { runDiscovery(ctx); close(ddone) }()
+
 	// Metrics and the health status endpoint share the metrics listener, which
 	// compose publishes on 127.0.0.1 only.
 	mmux := http.NewServeMux()
@@ -89,14 +108,15 @@ func main() {
 		merr <- err
 	}()
 
-	log.Printf("lb listening on %s (metrics on %s) with %d backends (selector=%s vnodes=%d debug=%v probe=%s/%s retry=%v)",
+	log.Printf("lb listening on %s (metrics on %s) with %d backends (selector=%s vnodes=%d debug=%v probe=%s/%s retry=%v discovery=%s/%s)",
 		ln.Addr(), mln.Addr(), len(cfg.Backends), cfg.Routing.Selector, cfg.Routing.VNodes, cfg.Debug,
-		cfg.Health.Interval, cfg.Health.Timeout, cfg.Retry.Enabled)
+		cfg.Health.Interval, cfg.Health.Timeout, cfg.Retry.Enabled, cfg.Discovery.Provider, cfg.Discovery.Interval)
 	err = proxy.Serve(ctx, ln, handler, cfg.Proxy.ShutdownTimeout)
 	cancel()
 	if me := <-merr; err == nil {
 		err = me
 	}
+	<-ddone
 	<-hdone
 	if err != nil {
 		log.Fatalf("lb: %v", err)

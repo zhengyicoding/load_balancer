@@ -68,7 +68,8 @@ func discardMetrics(m *metrics.Metrics) *metrics.Metrics {
 // ReverseProxy, all sharing tr, plus a hash ring with opts.VNodes points per
 // backend. This is the only place the ring is built; the request path only
 // reads it. Each backend's metric handles are resolved here too, so recording
-// a request never looks up a label. Every backend starts UP.
+// a request never looks up a label. Every backend starts UP. An empty list
+// gives an empty snapshot with a nil ring.
 func NewSnapshot(backends []config.Backend, tr http.RoundTripper, opts Options) (*pool.Snapshot, error) {
 	report := opts.Report
 	if report == nil {
@@ -89,6 +90,11 @@ func NewSnapshot(backends []config.Backend, tr http.RoundTripper, opts Options) 
 			Handler: newBackendProxy(cb.ID, target, tr, opts.Debug, report, m.ForBackend(cb.ID)),
 		})
 		ids = append(ids, cb.ID)
+	}
+	if len(ids) == 0 {
+		// EC2 discovery before its first non-empty sweep: no ring, and every
+		// request gets the LB's own 503.
+		return pool.NewSnapshot(nil, nil), nil
 	}
 	ring, err := hashring.New(ids, opts.VNodes)
 	if err != nil {

@@ -238,6 +238,76 @@ func TestRegisterDropped(t *testing.T) {
 	}
 }
 
+func TestDiscoveryMetrics(t *testing.T) {
+	type step func(m *Metrics)
+	tests := []struct {
+		name    string
+		steps   []step
+		errors  map[string]float64 // reason -> lb_discovery_errors_total{provider="static"}
+		lastOK  float64
+		success float64
+		changes float64
+		count   float64
+	}{
+		{"ok", []step{func(m *Metrics) { m.DiscoveryOK("static", time.Unix(100, 5e8)) }},
+			map[string]float64{}, 1, 100.5, 0, 0},
+		{"error after ok keeps success time",
+			[]step{
+				func(m *Metrics) { m.DiscoveryOK("static", time.Unix(100, 0)) },
+				func(m *Metrics) { m.DiscoveryError("static", ReasonParse) },
+				func(m *Metrics) { m.DiscoveryError("static", ReasonParse) },
+				func(m *Metrics) { m.DiscoveryError("static", ReasonRead) },
+			},
+			map[string]float64{ReasonParse: 2, ReasonRead: 1}, 0, 100, 0, 0},
+		{"recover", []step{
+			func(m *Metrics) { m.DiscoveryError("static", ReasonRead) },
+			func(m *Metrics) { m.DiscoveryOK("static", time.Unix(7, 0)) },
+		}, map[string]float64{ReasonRead: 1}, 1, 7, 0, 0},
+		{"membership", []step{
+			func(m *Metrics) { m.SetBackendCount(5) },
+			func(m *Metrics) { m.MembershipChanged(6) },
+			func(m *Metrics) { m.MembershipChanged(5) },
+		}, map[string]float64{}, 0, 0, 2, 5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			m := New(reg)
+			for _, s := range tt.steps {
+				s(m)
+			}
+			for reason, want := range tt.errors {
+				if got := metricstest.Value(t, reg, "lb_discovery_errors_total", "provider", "static", "reason", reason); got != want {
+					t.Errorf("errors{%s} = %v, want %v", reason, got, want)
+				}
+			}
+			if got := metricstest.Sum(t, reg, "lb_discovery_errors_total"); got != sumOf(tt.errors) {
+				t.Errorf("errors total = %v, want %v", got, sumOf(tt.errors))
+			}
+			if got := metricstest.Value(t, reg, "lb_discovery_last_ok", "provider", "static"); got != tt.lastOK {
+				t.Errorf("last_ok = %v, want %v", got, tt.lastOK)
+			}
+			if got := metricstest.Value(t, reg, "lb_discovery_last_success_timestamp_seconds", "provider", "static"); got != tt.success {
+				t.Errorf("last_success = %v, want %v", got, tt.success)
+			}
+			if got := metricstest.Value(t, reg, "lb_discovery_membership_changes_total"); got != tt.changes {
+				t.Errorf("changes = %v, want %v", got, tt.changes)
+			}
+			if got := metricstest.Value(t, reg, "lb_discovery_backends"); got != tt.count {
+				t.Errorf("backends = %v, want %v", got, tt.count)
+			}
+		})
+	}
+}
+
+func sumOf(m map[string]float64) float64 {
+	var s float64
+	for _, v := range m {
+		s += v
+	}
+	return s
+}
+
 func TestLint(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := New(reg)
@@ -249,6 +319,9 @@ func TestLint(t *testing.T) {
 	m.Routing().Observe(1e-6)
 	m.Retry()
 	m.Failover()
+	m.DiscoveryError("static", ReasonParse)
+	m.DiscoveryOK("static", time.Unix(1, 0))
+	m.MembershipChanged(3)
 	mfs, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)

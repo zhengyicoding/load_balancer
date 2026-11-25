@@ -27,11 +27,17 @@ func jitter(base time.Duration, frac, r float64) time.Duration {
 	return time.Duration(float64(base) * (1 + frac*(2*r-1)))
 }
 
-// probeLoop probes url every jittered interval and hands each result to the
-// writer. Sending blocks (probes are off the request path), so no result is
-// lost; it gives up only when ctx is cancelled.
-func (c *Checker) probeLoop(ctx context.Context, id, url string) {
-	t := time.NewTimer(jitter(c.cfg.Interval, c.cfg.Jitter, c.rand()))
+// probeLoop probes url every jittered interval and hands each result, tagged
+// with gen, to the writer. Sending blocks (probes are off the request path),
+// so no result is lost; it gives up only when ctx is cancelled. With
+// immediate (a backend added by discovery), the first probe runs at once
+// instead of after the first jittered interval.
+func (c *Checker) probeLoop(ctx context.Context, id string, gen uint64, url string, immediate bool) {
+	first := jitter(c.cfg.Interval, c.cfg.Jitter, c.rand())
+	if immediate {
+		first = 0
+	}
+	t := time.NewTimer(first)
 	defer t.Stop()
 	for {
 		select {
@@ -41,7 +47,7 @@ func (c *Checker) probeLoop(ctx context.Context, id, url string) {
 		}
 		ok := probe(ctx, c.client, url)
 		select {
-		case c.probes <- probeResult{id, ok}:
+		case c.probes <- probeResult{id, gen, ok}:
 		case <-ctx.Done():
 			return
 		}

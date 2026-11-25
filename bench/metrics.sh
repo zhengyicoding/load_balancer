@@ -35,6 +35,7 @@ METRICS_URL=${METRICS_URL:-http://127.0.0.1:9100/metrics}
 STATUS_URL=${STATUS_URL:-http://127.0.0.1:9100/debug/backends}
 COMPOSE=(docker compose -f deploy/docker/docker-compose.yml)
 export LB_CONFIG=lb.yaml
+export LB_CONFIG_DIR=./lb # the tracked configs (bench/discovery.sh uses a scratch copy)
 
 if [ "$STEADY_TO" -ge "$KILL_AT" ] || [ "$RESTART_AT" -ge "$DURATION" ]; then
 	echo "need STEADY_TO < KILL_AT and RESTART_AT < DURATION" >&2

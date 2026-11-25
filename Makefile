@@ -2,7 +2,7 @@
 STATICCHECK_VERSION ?= v0.7.0
 VEGETA_VERSION ?= v12.12.0
 
-.PHONY: build test bench lint up down tla failover-test metrics-test tf-plan
+.PHONY: build test bench lint up down tla failover-test metrics-test discovery-test tf-plan
 
 build:
 	go build -o bin/ ./cmd/...
@@ -37,6 +37,10 @@ failover-test:
 # M5 acceptance: load run, then the routing-decision p99 from Prometheus.
 metrics-test:
 	VEGETA_VERSION=$(VEGETA_VERSION) bench/metrics.sh
+
+# M6 acceptance: static hot-reload (add, remove, invalid write) under load.
+discovery-test:
+	VEGETA_VERSION=$(VEGETA_VERSION) bench/discovery.sh
 
 tf-plan:
 	@echo "make tf-plan: not implemented until M9" >&2; exit 1

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zhengyicoding/load_balancer/internal/config"
+	"github.com/zhengyicoding/load_balancer/internal/discovery"
 	"github.com/zhengyicoding/load_balancer/internal/pool"
 )
 
@@ -18,13 +19,21 @@ import (
 const passiveBuffer = 1024
 
 type probeResult struct {
-	id string
-	ok bool
+	id  string
+	gen uint64 // the prober's generation; stale generations are dropped
+	ok  bool
 }
 
-// Checker owns every backend's health state. Only its Run goroutine reads or
-// writes the trackers and stores snapshots in the pool; everything else talks
-// to it through channels.
+// prober is the writer's record of one backend's probe goroutine.
+type prober struct {
+	gen    uint64
+	cancel context.CancelFunc // nil until Run launches the goroutine
+}
+
+// Checker owns every backend's health state and the backend membership. Only
+// its Run goroutine reads or writes the trackers and probers and stores
+// snapshots in the pool; everything else talks to it through channels.
+// Discovery providers send desired membership lists with SetMembership.
 type Checker struct {
 	pool   *pool.Pool
 	cfg    config.Health
@@ -37,11 +46,33 @@ type Checker struct {
 	// every state change (M5 hooks the transitions counter here).
 	OnTransition func(id string, from, to pool.State)
 
+	// Build makes the snapshot (ring and per-backend handlers) for a
+	// membership list; in the LB it wraps proxy.NewSnapshot. It must be set
+	// before Run if SetMembership is used. Its health is ignored: the checker
+	// sets every backend's state before storing.
+	Build func([]config.Backend) (*pool.Snapshot, error)
+	// The membership hooks below, if set before Run, are called from the
+	// writer goroutine after the new snapshot has been stored.
+	//   OnAdd: for every added or re-addressed backend, with its initial state.
+	//   OnRemove: for every removed backend (M5: metrics.ForgetBackend).
+	//   OnMembership: once per applied change, with the new backend count.
+	//   OnRejected: when Build fails and the current membership is kept.
+	OnAdd        func(id string, s pool.State)
+	OnRemove     func(id string)
+	OnMembership func(n int)
+	OnRejected   func(err error)
+
 	passive chan string
 	probes  chan probeResult
+	members chan []config.Backend
 	dropped atomic.Uint64
 
-	trackers map[string]*Tracker // writer goroutine only
+	// Writer goroutine only.
+	trackers map[string]*Tracker
+	probers  map[string]*prober
+	gen      uint64
+	runCtx   context.Context // set by Run; nil means probers are not launched
+	wg       sync.WaitGroup
 }
 
 // New returns a Checker for the backends in p's current snapshot, starting
@@ -56,14 +87,35 @@ func New(p *pool.Pool, cfg config.Health) *Checker {
 		logf:     log.Printf,
 		passive:  make(chan string, passiveBuffer),
 		probes:   make(chan probeResult),
+		members:  make(chan []config.Backend),
 		trackers: map[string]*Tracker{},
+		probers:  map[string]*prober{},
 	}
 	snap := p.Load()
 	for i, b := range snap.Backends {
 		t := NewTracker(snap.Health[i])
 		c.trackers[b.ID] = &t
+		c.probers[b.ID] = c.newProber()
 	}
 	return c
+}
+
+func (c *Checker) newProber() *prober {
+	c.gen++
+	return &prober{gen: c.gen}
+}
+
+// SetMembership hands the desired backend list to the writer goroutine and
+// blocks until it is accepted or ctx is done. It implements discovery.Sink.
+// The list is copied, so the caller may reuse it.
+func (c *Checker) SetMembership(ctx context.Context, backends []config.Backend) error {
+	bs := append([]config.Backend(nil), backends...)
+	select {
+	case c.members <- bs:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // ReportFailure records a passive failure for backend id. It is called on the
@@ -90,15 +142,11 @@ func (c *Checker) Dropped() uint64 { return c.dropped.Load() }
 // Run probes every backend and applies probe results and passive reports until
 // ctx is cancelled. It must be called at most once.
 func (c *Checker) Run(ctx context.Context) {
-	var wg sync.WaitGroup
+	c.runCtx = ctx
 	for _, b := range c.pool.Load().Backends {
-		wg.Add(1)
-		go func(id, url string) {
-			defer wg.Done()
-			c.probeLoop(ctx, id, url)
-		}(b.ID, b.URL.String()+c.cfg.Path)
+		c.launch(b, c.probers[b.ID], false)
 	}
-	defer wg.Wait()
+	defer c.wg.Wait()
 	for {
 		select {
 		case <-ctx.Done():
@@ -106,18 +154,131 @@ func (c *Checker) Run(ctx context.Context) {
 		case id := <-c.passive:
 			c.handle(id, PassiveFail)
 		case r := <-c.probes:
-			ev := ProbeFail
-			if r.ok {
-				ev = ProbeOK
-			}
-			c.handle(r.id, ev)
+			c.handleProbe(r)
+		case bs := <-c.members:
+			c.applyMembership(bs)
 		}
 	}
 }
 
+// launch starts b's probe goroutine for generation pr.gen. Before Run (tests
+// that drive the writer directly) it only records the generation.
+func (c *Checker) launch(b pool.Backend, pr *prober, immediate bool) {
+	if c.runCtx == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(c.runCtx)
+	pr.cancel = cancel
+	c.wg.Add(1)
+	go func(id string, gen uint64, url string) {
+		defer c.wg.Done()
+		c.probeLoop(ctx, id, gen, url, immediate)
+	}(b.ID, pr.gen, b.URL.String()+c.cfg.Path)
+}
+
+// handleProbe applies a probe result if it came from the backend's current
+// prober. A result from a stopped prober (backend removed, or re-addressed
+// with a new prober) is dropped, so a probe of an old address never counts
+// toward the new one.
+func (c *Checker) handleProbe(r probeResult) bool {
+	pr, ok := c.probers[r.id]
+	if !ok || pr.gen != r.gen {
+		return false
+	}
+	ev := ProbeFail
+	if r.ok {
+		ev = ProbeOK
+	}
+	return c.handle(r.id, ev)
+}
+
+// applyMembership makes desired the backend set. It runs on the writer
+// goroutine, so it is serialized with every health update. It reports whether
+// a new snapshot was stored.
+//
+//   - Unchanged IDs keep their tracker, counters and passive window included.
+//   - Added IDs, and IDs whose addr changed, start RECOVERING with a new
+//     prober that probes immediately; they get traffic only after upAfter
+//     good probes.
+//   - Removed IDs lose their tracker and prober. Requests already dispatched
+//     to them hold the old snapshot's handler and finish normally; their
+//     passive reports are ignored as unknown IDs.
+//
+// The new ring and handlers come from Build. Its all-UP health is never
+// stored: health is set first, so an added backend is never routable early.
+// The hooks run only after the store, as metrics.ForgetBackend requires.
+func (c *Checker) applyMembership(desired []config.Backend) bool {
+	cur := c.pool.Load()
+	current := make([]config.Backend, len(cur.Backends))
+	for i, b := range cur.Backends {
+		current[i] = config.Backend{ID: b.ID, Addr: b.Addr}
+	}
+	ch := discovery.Diff(current, desired)
+	if ch.Empty() {
+		return false
+	}
+	built, err := c.Build(desired)
+	if err != nil {
+		c.logf("discovery: membership update rejected, keeping %d backends: %v", len(cur.Backends), err)
+		if c.OnRejected != nil {
+			c.OnRejected(err)
+		}
+		return false
+	}
+
+	fresh := make(map[string]bool, len(ch.Added)+len(ch.Changed))
+	for _, id := range ch.Added {
+		fresh[id] = true
+	}
+	for _, id := range ch.Changed {
+		fresh[id] = true
+	}
+	for _, id := range append(append([]string(nil), ch.Removed...), ch.Changed...) {
+		if pr := c.probers[id]; pr != nil && pr.cancel != nil {
+			pr.cancel()
+		}
+		delete(c.probers, id)
+		delete(c.trackers, id)
+	}
+	for id := range fresh {
+		t := NewTracker(pool.Recovering)
+		c.trackers[id] = &t
+		c.probers[id] = c.newProber()
+	}
+
+	h := make([]pool.State, len(built.Backends))
+	for i, b := range built.Backends {
+		h[i] = c.trackers[b.ID].State
+	}
+	c.pool.Store(built.WithHealth(h))
+
+	for _, b := range built.Backends {
+		if fresh[b.ID] {
+			c.launch(b, c.probers[b.ID], true)
+		}
+	}
+	for _, id := range ch.Removed {
+		if c.OnRemove != nil {
+			c.OnRemove(id)
+		}
+	}
+	for _, id := range append(append([]string(nil), ch.Added...), ch.Changed...) {
+		if c.OnAdd != nil {
+			c.OnAdd(id, pool.Recovering)
+		}
+	}
+	if c.OnMembership != nil {
+		c.OnMembership(len(built.Backends))
+	}
+	c.logf("discovery: membership changed: added=%v removed=%v readdressed=%v (%d backends)",
+		ch.Added, ch.Removed, ch.Changed, len(built.Backends))
+	return true
+}
+
 // handle applies ev to backend id and, if its state changed, publishes a new
-// snapshot that reuses the current Backends and Ring. Events for unknown ids
-// (e.g. a backend removed by discovery) are ignored. It reports whether a new
+// snapshot that reuses the current Backends and Ring. Only applyMembership
+// builds a new Ring. Events for unknown ids (e.g. a backend removed by
+// discovery) are ignored. It reports whether a new
 // snapshot was stored.
 func (c *Checker) handle(id string, ev Event) bool {
 	t, ok := c.trackers[id]

@@ -75,6 +75,18 @@ backends:
 		{"retry lower-case method", "retry: {methods: [get]}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "retry.methods[0]"},
 		{"retry empty method", "retry: {methods: ['']}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "retry.methods[0]"},
 		{"addr port not numeric", "backends:\n  - {id: a, addr: 'h:http'}\n", "port must be"},
+		{"discovery static explicit", "discovery: {provider: static, interval: 1s}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"discovery bad provider", "discovery: {provider: consul}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "discovery.provider"},
+		{"discovery negative interval", "discovery: {interval: -1s}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "discovery.interval"},
+		{"discovery static needs backends", "discovery: {provider: static}\n", "at least one backend"},
+		{"ec2 valid", "discovery: {provider: ec2, ec2: {region: us-east-1, pool: main, port: 9000}}\n", ""},
+		{"ec2 with backends", "discovery: {provider: ec2, ec2: {region: r, pool: p, port: 1}}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "backends must be empty"},
+		{"ec2 no region", "discovery: {provider: ec2, ec2: {pool: p, port: 1}}\n", "discovery.ec2.region"},
+		{"ec2 no pool", "discovery: {provider: ec2, ec2: {region: r, port: 1}}\n", "discovery.ec2.pool"},
+		{"ec2 no port", "discovery: {provider: ec2, ec2: {region: r, pool: p}}\n", "discovery.ec2.port"},
+		{"ec2 timeout not below interval", "discovery: {provider: ec2, interval: 5s, ec2: {region: r, pool: p, port: 1}}\n", "discovery.ec2.timeout"},
+		{"unknown discovery field", "discovery: {file: x}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "file"},
+		{"unknown ec2 field", "discovery: {provider: ec2, ec2: {region: r, pool: p, port: 1, tag: x}}\n", "tag"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -83,8 +95,11 @@ backends:
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
-				if cfg == nil || len(cfg.Backends) == 0 {
-					t.Fatalf("got empty config: %+v", cfg)
+				if cfg == nil {
+					t.Fatal("got nil config")
+				}
+				if cfg.Discovery.Provider == ProviderStatic && len(cfg.Backends) == 0 {
+					t.Fatalf("static config without backends: %+v", cfg)
 				}
 				return
 			}
@@ -123,11 +138,67 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 		{"health path default", cfg.Health.Path, "/healthz"},
 		{"retry enabled default", cfg.Retry.Enabled, true},
 		{"retry methods default", strings.Join(cfg.Retry.Methods, ","), "GET,HEAD,PUT,DELETE,OPTIONS"},
+		{"discovery provider default", cfg.Discovery.Provider, "static"},
+		{"discovery static interval default", cfg.Discovery.Interval, 2 * time.Second},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.got != tt.want {
 				t.Errorf("got %v, want %v", tt.got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseEC2Defaults(t *testing.T) {
+	tests := []struct {
+		name         string
+		yaml         string
+		wantInterval time.Duration
+		wantTimeout  time.Duration
+	}{
+		{"defaults", "discovery: {provider: ec2, ec2: {region: r, pool: p, port: 9000}}\n", 10 * time.Second, 5 * time.Second},
+		{"overrides", "discovery: {provider: ec2, interval: 30s, ec2: {region: r, pool: p, port: 9000, timeout: 20s}}\n", 30 * time.Second, 20 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tt.yaml))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Discovery.Interval != tt.wantInterval || cfg.Discovery.EC2.Timeout != tt.wantTimeout {
+				t.Errorf("interval=%v timeout=%v, want %v %v", cfg.Discovery.Interval, cfg.Discovery.EC2.Timeout, tt.wantInterval, tt.wantTimeout)
+			}
+		})
+	}
+}
+
+func TestRestartFields(t *testing.T) {
+	base := "backends:\n  - {id: a, addr: 'h:1'}\n"
+	tests := []struct {
+		name string
+		next string
+		want string
+	}{
+		{"identical", base, ""},
+		{"backends only", "backends:\n  - {id: a, addr: 'h:2'}\n  - {id: b, addr: 'h:3'}\n", ""},
+		{"vnodes", "routing: {vnodes: 10}\n" + base, "routing"},
+		{"health and retry", "health: {interval: 1s}\nretry: {enabled: false}\n" + base, "health,retry"},
+		{"discovery interval", "discovery: {interval: 1s}\n" + base, "discovery"},
+		{"debug", "debug: true\n" + base, "debug"},
+	}
+	old, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			next, err := Parse([]byte(tt.next))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(old.RestartFields(next), ","); got != tt.want {
+				t.Errorf("RestartFields = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -183,11 +254,11 @@ func TestLoad(t *testing.T) {
 // differ from the compose config only in retry.enabled, or the control would
 // measure something else.
 func TestRetryOffControlMatchesCompose(t *testing.T) {
-	normal, err := Load(filepath.Join("..", "..", "deploy", "docker", "lb.yaml"))
+	normal, err := Load(filepath.Join("..", "..", "deploy", "docker", "lb", "lb.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	off, err := Load(filepath.Join("..", "..", "deploy", "docker", "lb.retry-off.yaml"))
+	off, err := Load(filepath.Join("..", "..", "deploy", "docker", "lb", "lb.retry-off.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,5 +268,24 @@ func TestRetryOffControlMatchesCompose(t *testing.T) {
 	off.Retry.Enabled = true
 	if !reflect.DeepEqual(normal, off) {
 		t.Errorf("lb.retry-off.yaml differs from lb.yaml beyond retry.enabled:\n%+v\n%+v", normal, off)
+	}
+}
+
+// TestShippedConfigsLoad: every config file in the repo parses and validates.
+func TestShippedConfigsLoad(t *testing.T) {
+	for _, p := range []string{
+		filepath.Join("..", "..", "lb.example.yaml"),
+		filepath.Join("..", "..", "deploy", "docker", "lb", "lb.yaml"),
+		filepath.Join("..", "..", "deploy", "docker", "lb", "lb.retry-off.yaml"),
+	} {
+		t.Run(filepath.Base(p), func(t *testing.T) {
+			cfg, err := Load(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Discovery.Provider != ProviderStatic || cfg.Discovery.Interval != DefaultStaticInterval {
+				t.Errorf("discovery = %+v, want static every 2s", cfg.Discovery)
+			}
+		})
 	}
 }
