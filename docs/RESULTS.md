@@ -4,7 +4,7 @@ Every number here is recorded with the exact command, commit hash, machine, and 
 
 ## Environment (M3 runs)
 
-M4 failover runs and M5 metrics runs have their own environment blocks under [M4: failover](#m4-failover) and [M5: metrics](#m5-metrics).
+M4 failover runs, M5 metrics runs and M6 discovery runs have their own environment blocks under [M4: failover](#m4-failover), [M5: metrics](#m5-metrics) and [M6: discovery](#m6-discovery).
 
 | | |
 |---|---|
@@ -40,6 +40,12 @@ Environment commands: `git rev-parse HEAD`, `go version`, `sysctl -n machdep.cpu
 | Routing decision p99 (`lb_routing_decision_seconds`, Select only), 1000 rps, N=5, incl. one backend kill + restart | falls in the ≤ 2.5 µs bucket (resolution (1 µs, 2.5 µs]): steady state, full run, and exact over all 60000 requests (99.4133% ≤ 2.5 µs) | `make metrics-test` | `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
 | Metrics on the request path: allocs/op before → after M5 (`BenchmarkHandler` owner-up / owner-down / retry) | 32 → 32 / 32 → 32 / 49 → 49 | `go test -run='^$' -bench=BenchmarkHandler -benchmem -count=5 ./internal/proxy` | `b90524a` vs `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
 | `BenchmarkHandler` ns/op median, before → after M5, default GC (owner-up) | 5056.0 → 6136.0 (+1080.0); cause unproven, see M5 section | same | `b90524a` vs `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
+| Static hot-reload: add write → new backend in the ring (`/debug/backends`), 10 runs at 500 rps, N=5 → 6 | median 1359.9 ms, max 1985.5 ms | `make discovery-test` | `00b0cce` | Apple M1 Pro | 2026-11-25 |
+| Static hot-reload: add write → first request served by the new backend (includes 3 health probes) | median 2322.1 ms, max 2991.0 ms | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
+| Static hot-reload: remove write → backend gone from `/debug/backends` | median 1191.8 ms, max 1966.0 ms | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
+| Static hot-reload: failed requests during add, removal, invalid write and restore | 0 of 180000 | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
+| Static hot-reload: keys moved on add (1000 keys, same in every run) | 179 (17.90%), all to the new backend, 0 unnecessary; theory 16.67%; all 1000 back on their original backend after removal | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
+| Static hot-reload: invalid YAML write | membership and health unchanged in all 10 runs; parse-error counter +3 per 6 s hold | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
 
 How to read these numbers:
 
@@ -718,4 +724,134 @@ BenchmarkRequestPath-10    	 6103156	       195.2 ns/op	       0 B/op	       0 a
 BenchmarkRequestPath-10    	 6225208	       190.9 ns/op	       0 B/op	       0 allocs/op
 BenchmarkRequestPath-10    	 6379622	       188.6 ns/op	       0 B/op	       0 allocs/op
 BenchmarkRequestPath-10    	 6404494	       189.6 ns/op	       0 B/op	       0 allocs/op
+```
+
+## M6: discovery
+
+### Environment (M6 runs)
+
+| | |
+|---|---|
+| Commit | `00b0cceb4f612f3a706159550e6b6080e7d80a86` ("M6: discovery (static hot-reload + EC2 provider)"), clean tree (the script records `dirty=no`) |
+| Machine | Apple M1 Pro, 10 CPUs, 17179869184 bytes RAM (16 GiB) |
+| OS | macOS 26.6.2 (build 25G83) |
+| Go | go1.25.5 darwin/arm64 |
+| Docker | Docker version 29.9.3, build 5457199 (Docker Desktop): LB + backend1–6, Prometheus running but unused by this test |
+| Load generator | vegeta v12.12.0 (installed to a temp dir, not in go.mod), same host as Docker |
+| Date | 2026-11-25, load started 23:21:31 UTC |
+
+Command, from the repo root:
+
+```
+make discovery-test    # bench/discovery.sh with defaults
+```
+
+Procedure (`bench/discovery.sh` defaults):
+- **Config.** The LB runs on a scratch copy of `deploy/docker/lb/` (`LB_CONFIG_DIR`), mounted as a directory at `/etc/lb`. `lb.yaml` lists b1–b5. `backend6` (`b6`) runs in compose but is not in the file. The script checks the LB banner (`discovery=static/2s`) and that the container sees the scratch file.
+- **Load.** Each of 10 runs is vegeta at 500 rps for 36 s, cycling over 1000 fixed `X-Session-Id` keys (18000 requests per run).
+- **Writes.** Every write replaces `lb.yaml` by rename (a new inode, as an editor does):
+  - at 5 s, plus a random 0–2000 ms: a copy that adds `b6`;
+  - at 17 s, plus a random 0–2000 ms: the original (b6 removed);
+  - at 24 s: a truncated file that ends mid-mapping and doesn't parse, held 6 s;
+  - then the original again, held 3 s.
+  The random delay spreads the writes across the LB's 2 s poll cycle. Without it, every write lands at the same point in the cycle (see "How to read these numbers").
+- **Measurement.** `bench/discoverystat` polls `/debug/backends` every 10 ms after each write and analyzes vegeta's per-request results. All times use one host clock.
+
+### Definitions
+
+- **(a) In the ring:** write → first `/debug/backends` response that lists `b6`, in any state (normally RECOVERING). This is when `b6` is in the stored snapshot's ring.
+- **(a′) Routable:** write → first `/debug/backends` response that shows `b6` UP.
+- **(b) First request:** write → vegeta send time of the first request `b6` answered.
+- **Removal:** write → first `/debug/backends` response without `b6`, and write → send time of the last request `b6` answered.
+- **Failed request:** a transport error or a non-2xx status, counted by phase (before the add, during the add, while b6 is in, during the removal, after the removal including the invalid write).
+- **Moved keys:** each key's backend before the add, compared with its backend while `b6` was UP. "Unnecessary" means a key moved between two of b1–b5. After the removal, each key must be back on its pre-add backend.
+- Poll-based times are upper bounds: the change happened at most one 10 ms poll interval plus one round trip earlier.
+
+### Results
+
+| | Value |
+|---|---|
+| Failed requests, all phases, 10 runs | **0 of 180000** (vegeta: 180000 × 200, 0 errors) |
+| **(a)** add write → b6 in the ring (`/debug/backends`) | **median 1359.9 ms, max 1985.5 ms** |
+| (a′) add write → b6 UP | median 2324.3 ms, max 2991.8 ms |
+| (b) add write → first request b6 answered | median 2322.1 ms, max 2991.0 ms |
+| remove write → b6 gone from `/debug/backends` | median 1191.8 ms, max 1966.0 ms |
+| remove write → last request b6 answered (send time) | median 1177.2 ms, max 1961.2 ms |
+| Keys moved on add (N=5 → 6) | 179 of 1000 (17.90%) in every run, all to b6; theory 1/(N+1) = 16.67% |
+| Unnecessary moves (between b1–b5) | 0 in every run |
+| Keys back on their original backend after removal | 1000 of 1000 in every run |
+| Invalid write: `/debug/backends` unchanged for the 6 s hold | yes, in all 10 runs (514–525 polls per run) |
+| Invalid write: `lb_discovery_errors_total{provider="static",reason="parse"}` | +3 per run (one per 2 s poll during the hold), 30 at the end |
+| Restore of the valid file: `/debug/backends` unchanged for 3 s | yes, in all 10 runs |
+| `lb_discovery_membership_changes_total` at the end | 20 (10 adds + 10 removals; restores were no-ops) |
+| SPEC M6 target "added to the ring within 3 s without dropping requests" | met: (a) max 1985.5 ms, 0 failed requests |
+
+How to read these numbers:
+
+- **Which number backs "within 3 s".** The SPEC says "adds it to the ring within 3 s", which is (a), and (a) is bounded by the 2 s poll plus build time. (b) is a different, larger number: after the backend is in the ring it is RECOVERING and must pass 3 probes (the first immediately, then two at 500 ms ± 10%) before it gets traffic. So (a′) − (a) was 940.6–1084.9 ms across the runs. (b)'s max here, 2991.0 ms, is under 3 s by only 9 ms. Its worst case is about 2 s + 1.1 s, so it can exceed 3 s. Don't present (b) as a 3 s guarantee.
+- **(b) is sometimes slightly below (a′).** (a′) is a poll observation, an upper bound on when b6 became UP, while (b) is a send time. Runs 3, 4, 6, 7, 8 and 10 show (b) a few ms earlier than (a′).
+- **Removal drops nothing.** b6 kept answering requests until the removal took effect (up to 1961.2 ms after the write), and no request failed in the removal phase. Requests already in flight on b6 finish on the old snapshot's handler (also covered by `TestRemovedBackendFinishesInFlight`).
+- **Moved keys are one measurement, repeated.** Every run uses the same 1000 keys on the same ring, so 179/1000 is identical in all 10 runs. That isn't ten independent samples. At N=5, 1/(N+1) is 16.67%. This is **not** the < 5% redistribution claim, which needs N ≥ 20 (M3, `cmd/rebalance-sim`).
+- **Why the writes are randomized.** In uncommitted trial runs, writes at whole seconds after the load started hit only one or two points in the 2 s poll cycle, and (a) came out at about 1.06 s or about 0.05 s. That understates the worst case. Those trials aren't reported here. This run uses `PHASE_JITTER_MS=2000`, and (a) spans 252.9–1985.5 ms.
+- **Scope.** One machine, Docker Desktop, 5 → 6 backends, GETs only, static provider. The EC2 provider is covered only by unit tests against a mocked `DescribeInstances` (M9 runs it on AWS).
+- **Resume wording should match what was measured.** For example: "hot-added backends join the hash ring within 2 s of a config write (max 1985.5 ms over 10 runs, 500 rps) and removals complete with 0 failed requests of 180000; invalid config writes are rejected with no effect". Don't say "serves traffic within 3 s" unless you cite (b) and its 2991.0 ms max.
+
+### Raw output: `make discovery-test`
+
+`bench/out/discovery-20261125T232123Z/env.txt`:
+
+```
+date_utc=2026-11-25T23:21:31Z
+commit=00b0cceb4f612f3a706159550e6b6080e7d80a86 dirty=no
+lb_config=deploy/docker/lb/lb.yaml (scratch copy in bench/out/discovery-20261125T232123Z/conf, directory-mounted)
+runs=10 rate=500 duration=36s keys=1000 phase_jitter_ms=2000 add_at=5s remove_at=17s invalid_at=24s hold=6s restore_hold=3s poll_interval=10ms vegeta=v12.12.0
+go=go version go1.25.5 darwin/arm64
+docker=Docker version 29.9.3, build 5457199
+machine=Apple M1 Pro cpus=10
+```
+
+`bench/out/discovery-20261125T232123Z/summary.txt`:
+
+```
+run  appear_ms     up_ms  first_ms   gone_ms   last_ms  failed    moved/keys  unnec  post!= invalid  restore
+1       1678.4    2743.3    2754.6     160.5     124.5       0    179/1000        0       0    true     true
+2        397.9    1397.2    1398.8    1705.5    1680.8       0    179/1000        0       0    true     true
+3       1985.5    2991.8    2991.0     206.2     200.8       0    179/1000        0       0    true     true
+4       1049.5    2037.7    2030.0     255.0     245.5       0    179/1000        0       0    true     true
+5       1670.3    2610.9    2614.1    1006.0    1000.8       0    179/1000        0       0    true     true
+6        252.9    1225.6    1224.4    1377.5    1353.6       0    179/1000        0       0    true     true
+7       1801.6    2791.1    2780.3    1897.6    1876.5       0    179/1000        0       0    true     true
+8       1777.3    2745.2    2740.4    1966.0    1961.2       0    179/1000        0       0    true     true
+9        663.0    1747.5    1748.1     835.1     814.5       0    179/1000        0       0    true     true
+10       501.8    1469.6    1465.0    1675.7    1655.1       0    179/1000        0       0    true     true
+
+runs=10 requests=180000 failed=0
+(a)  add write -> listed in /debug/backends (in ring)   median   1359.9 ms  max   1985.5 ms
+(a') add write -> UP (routable)                         median   2324.3 ms  max   2991.8 ms
+(b)  add write -> first request served (send time)      median   2322.1 ms  max   2991.0 ms
+     remove write -> gone from /debug/backends          median   1191.8 ms  max   1966.0 ms
+     remove write -> last request served (send time)    median   1177.2 ms  max   1961.2 ms
+keys moved on add, per run: 17.90%..17.90% of keys seen (theory 1/(N+1) = 16.67%); summed over runs: 1790 moved, 1790 to the new backend, 0 unnecessary
+keys back on their original owner after removal: 10000/10000 (mismatches 0)
+PASS: 0 failed requests; every add listed within 3s; no unnecessary moves; invalid write ignored
+```
+
+Discovery series from `bench/out/discovery-20261125T232123Z/metrics.txt` (scraped after the last run):
+
+```
+lb_discovery_backends 5
+lb_discovery_errors_total{provider="static",reason="parse"} 30
+lb_discovery_last_ok{provider="static"} 1
+lb_discovery_last_success_timestamp_seconds{provider="static"} 1.7956492537722638e+09
+lb_discovery_membership_changes_total 20
+```
+
+First run's discovery lines from `bench/out/discovery-20261125T232123Z/lb.log` (runs 2–10 repeat the same pattern):
+
+```
+2026/11/25 23:21:27 lb listening on [::]:8080 (metrics on [::]:9100) with 5 backends (selector=hashring vnodes=150 debug=false probe=500ms/300ms retry=true discovery=static/2s)
+2026/11/25 23:21:37 discovery: membership changed: added=[b6] removed=[] readdressed=[] (6 backends)
+2026/11/25 23:21:49 discovery: membership changed: added=[] removed=[b6] readdressed=[] (5 backends)
+2026/11/25 23:21:55 discovery: static: keeping last good membership: /etc/lb/lb.yaml: decode config: yaml: line 28: did not find expected ',' or '}'
+2026/11/25 23:22:01 discovery: static: /etc/lb/lb.yaml is valid again
 ```
