@@ -1,0 +1,7 @@
+bin/
+tla2tools.jar
+tla/states/
+*.tfstate
+*.tfstate.*
+.terraform/
+*.out
