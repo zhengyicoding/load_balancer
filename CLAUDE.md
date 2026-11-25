@@ -10,7 +10,8 @@ This is a Go (1.22+) HTTP layer-7 load balancer built milestone by milestone (M0
 
 ## Progress
 
-- M0 complete (staticcheck v0.7.0, Go 1.25.x in CI). CI status not yet confirmed.
+- M0 complete (staticcheck v0.7.0, Go 1.25.x in CI). CI green on `main`.
+- M1 implemented (config, pool, round-robin proxy, `cmd/backend`, `cmd/lb`); `make lint test` passes locally. Not yet committed or CI-verified.
 
 ## Commands
 
@@ -44,6 +45,8 @@ client ──► LB (:8080) ──► hash ring lookup ──► backend_i (:900
 ```
 
 - **Immutable snapshots on the hot path.** The pool (backends + health state) and the hash ring are immutable and swapped through `atomic.Pointer`. Health and discovery never mutate in place. They build a new snapshot and swap it in. The request path takes no locks and allocates nothing beyond what `net/http` needs.
+- **Per-backend handlers live on the snapshot.** Each `pool.Backend` carries its own `http.Handler` (a `httputil.ReverseProxy` with `Rewrite` fixed to that backend), all sharing one `http.Transport`. `proxy.Handler` does `Load` → `Select` → `b.Handler.ServeHTTP`, with no `context.WithValue` on the hot path. Discovery/health rebuild handlers together with the snapshot. `Selector.Select` stays a separate call so M5 can time it.
+- **Forwarded headers:** the LB *overwrites* (never appends) `X-Forwarded-For`/`-Proto`/`-Host` (`ReverseProxy.SetXForwarded`), so clients can't spoof them. In M3 the LB's client-IP session key must come from `RemoteAddr`, never from XFF. `cmd/backend` is the opposite: behind the LB it uses the first XFF entry, since its `RemoteAddr` is the LB.
 - **Routing:** consistent hashing (xxhash, 150 vnodes/backend by default, sorted slice + binary search). Session key priority: `LB_SESSION` cookie → `X-Session-ID` header → client IP. The LB sets `LB_SESSION` when the cookie is missing. Unhealthy backends are skipped by walking clockwise to the next healthy point.
 - **Health state machine:** `UP → SUSPECT → DOWN → RECOVERING → UP`, driven by active `/healthz` probes and passive failures (conn errors, 502/503/504). Backends added by discovery enter as RECOVERING. The TLA+ model in `tla/` must use the same states. Change the Go code and the spec together.
 - **Retry:** retry once, on the next healthy ring backend, only for connection refused/reset before any bytes are sent, and only for idempotent methods.

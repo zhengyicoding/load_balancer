@@ -1,0 +1,15 @@
+# Example LB config. Run: go run ./cmd/lb -config lb.example.yaml
+listen: ":8080"
+debug: false # true adds an X-Backend-ID response header
+proxy:
+  dial_timeout: 500ms
+  response_header_timeout: 5s
+  max_idle_conns_per_host: 100 # must be >= 100
+  shutdown_timeout: 10s
+backends:
+  - id: b1
+    addr: 127.0.0.1:9001
+  - id: b2
+    addr: 127.0.0.1:9002
+  - id: b3
+    addr: 127.0.0.1:9003
