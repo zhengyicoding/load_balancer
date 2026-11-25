@@ -88,6 +88,11 @@ const (
 )
 
 // Default returns a Config with defaults applied and no backends.
+// ReservedBackendID is the backend label lb_requests_total uses for requests
+// the LB answered itself because no backend was routable, so no backend may
+// have it as its ID.
+const ReservedBackendID = "none"
+
 func Default() Config {
 	return Config{
 		Listen:        ":8080",
@@ -199,6 +204,8 @@ func (c *Config) Validate() error {
 	for i, b := range c.Backends {
 		if b.ID == "" {
 			add("backends[%d]: id is required", i)
+		} else if b.ID == ReservedBackendID {
+			add("backends[%d]: id %q is reserved (metrics label for requests no backend served)", i, b.ID)
 		} else if _, dup := ids[b.ID]; dup {
 			add("backends[%d]: duplicate id %q", i, b.ID)
 		}

@@ -65,7 +65,7 @@ func TestFailoverIntegration(t *testing.T) {
 	go func() { checker.Run(ctx); close(hdone) }()
 	t.Cleanup(func() { cancel(); <-hdone })
 
-	lb := httptest.NewServer(proxy.NewHandler(p, proxy.HashRing{}, cfg.Session, cfg.Retry))
+	lb := httptest.NewServer(proxy.NewHandler(p, proxy.HashRing{}, cfg.Session, cfg.Retry, nil))
 	t.Cleanup(lb.Close)
 
 	// Owners with everything UP, and where each key must go if its owner dies.
@@ -73,7 +73,7 @@ func TestFailoverIntegration(t *testing.T) {
 	keysOn := map[string][]string{}
 	for k := 0; k < nKeys; k++ {
 		key := fmt.Sprintf("s%02d", k)
-		b, _ := (proxy.HashRing{}).Select(snap, key)
+		b, _, _ := (proxy.HashRing{}).Select(snap, key)
 		owner[key] = b.ID
 		keysOn[b.ID] = append(keysOn[b.ID], key)
 	}

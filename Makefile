@@ -2,7 +2,7 @@
 STATICCHECK_VERSION ?= v0.7.0
 VEGETA_VERSION ?= v12.12.0
 
-.PHONY: build test bench lint up down tla failover-test tf-plan
+.PHONY: build test bench lint up down tla failover-test metrics-test tf-plan
 
 build:
 	go build -o bin/ ./cmd/...
@@ -33,6 +33,10 @@ tla:
 # RETRY=off make failover-test runs the negative control (retry disabled).
 failover-test:
 	VEGETA_VERSION=$(VEGETA_VERSION) bench/failover.sh
+
+# M5 acceptance: load run, then the routing-decision p99 from Prometheus.
+metrics-test:
+	VEGETA_VERSION=$(VEGETA_VERSION) bench/metrics.sh
 
 tf-plan:
 	@echo "make tf-plan: not implemented until M9" >&2; exit 1

@@ -22,7 +22,12 @@ This is a Go (1.22+) HTTP layer-7 load balancer built milestone by milestone (M0
   - Static backends start UP; discovery-added ones (M6) must start RECOVERING (`health.NewTracker(pool.Recovering)`).
   - `health.Checker` is the only goroutine that calls `pool.Store`. M6 discovery must send membership changes through it, not store snapshots itself. Health-only swaps use `Snapshot.WithHealth`, which keeps the same `Backends` slice and `Ring` pointer.
   - Retry is plumbed through a pooled `attemptWriter` (ResponseWriter wrapper with `Unwrap`) that the per-backend `ErrorHandler` type-asserts, so there is no `context.WithValue` on the hot path.
+- M5 implemented, not yet committed: `internal/metrics` (all §4.5 metrics + `lb_backend_state`, `lb_passive_reports_dropped_total`; definitions in ARCHITECTURE.md "Metrics (M5)"), `Selector.Select` returns a `failover` flag, per-backend metric handles resolved in `NewSnapshot`, `metrics.ForgetBackend` hook for M6, `bench/metrics.sh` + `bench/promstat`, `make metrics-test`. `lb_requests_total` is recorded once per request; `ModifyResponse` must always return nil. Tests read metrics via `internal/metrics/metricstest`, not `prometheus/testutil` (that would add `kylelemons/godebug` to go.mod). Grafana skipped.
 - **Minimum Go version is 1.25.0** (`go.mod` was 1.22). `client_golang` v1.24.0 requires it; v1.25.0 needs Go 1.26 and was not used because local and CI are on 1.25.x. Don't bump `client_golang` past v1.24.x until CI's Go is raised.
+
+## Open items
+
+- **BenchmarkHandler slowdown after M5 (investigate in M8).** At default GC, `BenchmarkHandler` (`internal/proxy/bench_test.go`) is about 900 ns/op slower after M5, with identical allocs/op. The metric work alone (`BenchmarkRequestPath` in `internal/metrics`) is 191 ns/op with 0 allocs, and with less frequent GC (`GOGC=400`) the gap is about 250 ns. The suspected cause is a GC side effect of the benchmark's small heap, but that is **unproven**. In M8, take a CPU profile before quoting end-to-end latency, and don't attribute or quote the gap until then.
 
 ## Commands
 
@@ -33,6 +38,7 @@ These are the planned `Makefile` targets from SPEC.md. Check that a target exist
 - `make up` / `make down`: Docker Compose env (LB + 5 backends + Prometheus)
 - `make tla`: runs TLC via a downloaded `tla2tools.jar` (never commit the jar)
 - `make failover-test`: `bench/failover.sh`. `RETRY=off make failover-test` is the negative control (`deploy/docker/lb.retry-off.yaml` via `LB_CONFIG`; must report failures). Both modes report detection time (kill → `/debug/backends` shows DOWN, 10 ms polls). Needs Docker; vegeta pinned via `VEGETA_VERSION`, installed to a temp dir, never in go.mod; raw output in `bench/out/` (gitignored).
+- `make metrics-test`: `bench/metrics.sh` (M5 acceptance). 1000 rps × 60 s, kills/restarts backend3 at 25/40 s, saves raw Prometheus responses + `/metrics` in `bench/out/metrics-*`, and reports the p99 routing bucket for the steady window [5,24] s and the full run. Report as "p99 falls in the ≤ X bucket", never the interpolated value as exact.
 - `make tf-plan`: Terraform plan for `deploy/terraform`
 - Before finishing any milestone, run `go test -race ./...`
 - Single test: `go test -race -run TestName ./internal/<pkg>`

@@ -111,7 +111,7 @@ func newHarness(t *testing.T, backends []config.Backend, retry config.Retry) *ha
 		t.Fatal(err)
 	}
 	h.snap = snap
-	handler := proxy.NewHandler(pool.New(snap), proxy.HashRing{}, cfg.Session, retry)
+	handler := proxy.NewHandler(pool.New(snap), proxy.HashRing{}, cfg.Session, retry, nil)
 	h.lb = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 		h.served <- struct{}{}
@@ -125,7 +125,7 @@ func (h *harness) keyOwnedBy(t *testing.T, id string) string {
 	t.Helper()
 	for i := 0; i < 100000; i++ {
 		k := fmt.Sprintf("key-%d", i)
-		if b, _ := (proxy.HashRing{}).Select(h.snap, k); b.ID == id {
+		if b, _, _ := (proxy.HashRing{}).Select(h.snap, k); b.ID == id {
 			return k
 		}
 	}

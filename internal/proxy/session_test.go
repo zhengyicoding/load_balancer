@@ -174,7 +174,7 @@ func TestHashRingSelect(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := (HashRing{}).Select(tt.snap, "k"); err != ErrNoBackends {
+			if _, _, err := (HashRing{}).Select(tt.snap, "k"); err != ErrNoBackends {
 				t.Errorf("err = %v, want ErrNoBackends", err)
 			}
 		})
@@ -188,13 +188,13 @@ func TestHashRingSameKeySameBackend(t *testing.T) {
 	keys := []string{"8f14e45fceea167a5a36dedd4bea2543", "user-42", "10.0.0.7", ""}
 	used := map[string]bool{}
 	for _, k := range keys {
-		first, err := (HashRing{}).Select(snap, k)
+		first, _, err := (HashRing{}).Select(snap, k)
 		if err != nil {
 			t.Fatal(err)
 		}
 		used[first.ID] = true
 		for i := 0; i < 10000; i++ {
-			b, err := (HashRing{}).Select(snap, k)
+			b, _, err := (HashRing{}).Select(snap, k)
 			if err != nil || b != first {
 				t.Fatalf("key %q call %d: got %v, %v; want %s", k, i, b, err, first.ID)
 			}
@@ -253,7 +253,7 @@ func BenchmarkRoute(b *testing.B) {
 			snap := ringSnapshot(b, n)
 			if tc.down {
 				// Mark the cookie's owner DOWN so Select has to walk the ring.
-				owner, _ := (HashRing{}).Select(snap, "8f14e45fceea167a5a36dedd4bea2543")
+				owner, _, _ := (HashRing{}).Select(snap, "8f14e45fceea167a5a36dedd4bea2543")
 				h := make([]pool.State, n)
 				h[indexOf(snap, owner.ID)] = pool.Down
 				snap = snap.WithHealth(h)
@@ -266,7 +266,7 @@ func BenchmarkRoute(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				key := sessionKey(w, r, true)
-				if _, err := sel.Select(p.Load(), key); err != nil {
+				if _, _, err := sel.Select(p.Load(), key); err != nil {
 					b.Fatal(err)
 				}
 			}

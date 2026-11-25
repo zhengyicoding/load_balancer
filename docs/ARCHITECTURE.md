@@ -89,3 +89,64 @@ Why nothing was sent:
 - **Detection time.** A watcher polls `/debug/backends` every 10 ms (`POLL_INTERVAL`) from just before the kill. It records the time from the kill to the first response showing the backend DOWN. That is an upper bound: the real transition happened at most one poll interval plus one poll round trip earlier.
 - **Negative control.** `RETRY=off make failover-test` runs the same procedure with the LB on `deploy/docker/lb.retry-off.yaml`, selected through the `LB_CONFIG` compose variable. That file is identical to `lb.yaml` except for `retry.enabled: false`, and a config test enforces this. With retry off, failures during failover reach the client, so every run must report failed requests and non-zero downtime. Zero means the measurement is broken. The script also checks the running LB's startup banner for the expected `retry=` value.
 - Over 10 runs (backend1..5, twice) it prints median and max downtime and detection time. Measured numbers live only in `docs/RESULTS.md`.
+
+## Metrics (M5)
+
+All collectors live in `internal/metrics` and are served from the LB's own registry (plus the Go and process collectors) at `:9100/metrics`. Tests use a fresh `prometheus.NewRegistry()` each, never the global one.
+
+| Metric | Type / labels | Definition |
+|---|---|---|
+| `lb_requests_total` | counter `{backend,code}` | **One increment per client request** that reaches `Handler.ServeHTTP`. `code` is the status the LB sent to the client. `backend` is the backend whose attempt produced that response. For a retried request that is the **second** backend; the failed first attempt adds nothing here. Special cases: no routable backend → `{backend="none",code="503"}` (`none` is a reserved backend ID); retry wanted but no second routable backend → `{backend=<first>,code="502"}`; client went away before the response → `code="499"` (nginx convention: nothing was delivered). |
+| `lb_routing_decision_seconds` | histogram | Wall time of the initial `Selector.Select` call only. One observation per request, including when Select returns `ErrNoBackends`. Session-key extraction, `pool.Load`, the retry's `Selector.Retry` and everything upstream are excluded. |
+| `lb_upstream_duration_seconds` | histogram `{backend}` | **Per attempt**: from the ReverseProxy calling `RoundTrip` on that backend's transport (connection acquisition and dial included) to `RoundTrip` returning (response headers parsed, or an error). Body streaming is excluded. Failed attempts are observed too, so a retried request contributes two observations, one per backend. |
+| `lb_backend_up` | gauge `{backend}` | `1` when the published state is routable (UP or SUSPECT), else `0`. It comes from `pool.State.Routable()`, the same single source as routing and the TLA+ `NeverRouteToDown`. |
+| `lb_backend_state` | gauge `{backend}` | The numeric `pool.State`: 0=UP, 1=SUSPECT, 2=DOWN, 3=RECOVERING. It separates SUSPECT from UP, which `lb_backend_up` deliberately does not. |
+| `lb_backend_state_transitions_total` | counter `{backend,from,to}` | +1 per state change, from `Checker.OnTransition` on the writer goroutine, after the new snapshot is stored. |
+| `lb_failovers_total` | counter | Requests whose initial Select skipped the key's ring owner (or, for round robin, the rotation's slot) because it was **not routable**. This is a routing-level event driven by the health view, before any attempt is made. |
+| `lb_retries_total` | counter | Second attempts actually **dispatched** after a dial-phase error on the first attempt. This is a request-level event driven by a real failure. A retry that finds no second backend is not counted (it is the `{<first>,502}` case above). One request can count in both counters. |
+| `lb_passive_reports_dropped_total` | counter | `Checker.Dropped()`: passive reports dropped because the 1024-slot channel was full. |
+
+**Exactly one `lb_requests_total` increment per request.** There are three recording sites, and they are mutually exclusive:
+1. `ModifyResponse`, for a request that got an upstream response. It **always returns nil**. A non-nil return would make ReverseProxy also call `ErrorHandler`, which would count a second time as a 502. `TestModifyResponseNeverErrors` pins this, and every row of `TestMetricDefinitions` asserts `sum(lb_requests_total) == 1` (the "502 passthrough" row would read 2).
+2. `ErrorHandler`, when the round trip failed and no retry follows.
+3. `Handler.ServeHTTP` itself, for its 503 (no backend) and the 502 when a retry finds no second backend. That 502 is labelled with the first backend, which the `attemptWriter` carries in `last`.
+
+A retry is only possible after a dial error, which never reaches `ModifyResponse`. So the failed attempt and the retry can't both record.
+
+**Timing `Select` and nothing else.**
+```go
+key := sessionKey(w, r, h.sess.SetCookie)
+snap := h.pool.Load()
+t0 := time.Now()                               // clock read 1
+b, failover, err := h.sel.Select(snap, key)
+h.routing.Observe(time.Since(t0).Seconds())    // clock read 2, before the error check
+```
+`Select` returns a `failover` flag. `walk` and `pick` already know whether they stepped past a non-routable owner, so the flag costs nothing extra.
+
+**Buckets.**
+- `lb_routing_decision_seconds`: 1µs, 2.5µs, 5µs, 10µs, 25µs, 50µs, 100µs, 250µs, 500µs, 1ms, 2.5ms, 5ms, +Inf. 1 ms is an exact boundary, so "< 1 ms" can be read off the bucket counts.
+- `lb_upstream_duration_seconds`: 100µs, 250µs, 500µs, 1ms, 2.5ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s (the default `response_header_timeout`), +Inf.
+- Quantiles are reported as "p99 falls in the ≤ X bucket", with the bucket's range as its resolution. `histogram_quantile` output is shown only as Prometheus' interpolation.
+
+**No new allocations on the request path.**
+- Each backend's handles are resolved once in `proxy.NewSnapshot` (`metrics.ForBackend`) and captured by that backend's ReverseProxy closures, like its handler. They are 17 pre-resolved `lb_requests_total` counters (200, 201, 204, 206, 301, 302, 304, 400, 401, 403, 404, 429, 499, 500, 502, 503, 504) and the upstream observer. Recording a known code is a `switch` to an array index plus an atomic add.
+- An unexpected code (e.g. 418) takes a slow path, `WithLabelValues(id, strconv.Itoa(code))`. That allocates, but only for codes outside the list. Cardinality is bounded, because net/http only allows codes 100–999.
+- The pre-resolved codes appear as zero-valued series, which avoids absent-series gaps in `rate()`.
+- `lb_upstream_duration_seconds` comes from a per-backend `timedTransport` wrapping the one shared `http.Transport`, so connection pooling is unchanged.
+- `pool` stays free of Prometheus imports.
+- `BenchmarkHandler` (full path: session key, Select, ReverseProxy, stub upstream) shows identical allocs/op before and after M5.
+
+**Series cleanup (hook for M6).** `Metrics.ForgetBackend(id)` deletes every series labelled `backend=id`, from requests, upstream, up, state and transitions. M6 contract:
+- The checker, as the single writer, calls it for each removed backend after storing the snapshot without it.
+- Added backends get their handles from `NewSnapshot` and their gauges set to RECOVERING.
+- A request still in flight on the old snapshot may increment a deleted handle. That increment is lost, which is harmless. Only the unexpected-code slow path could re-create a series.
+
+**Grafana.** Skipped in M5 (optional in SPEC.md). A provisioned dashboard needs a datasource, a provisioning directory and a compose service.
+
+**Acceptance run.** `make metrics-test` runs `bench/metrics.sh`:
+- vegeta (pinned) sends 1000 rps for 60 s over 100 session keys. `backend3` is killed at 25 s and restarted at 40 s, so the health, failover and retry metrics move.
+- The script saves raw Prometheus API responses for two windows:
+  - **Steady state**, `[5 s, 24 s]` before the kill.
+  - **Full run**, `[0, 60 s]`, plus the exact `histogram_quantile(0.99, sum(rate(lb_routing_decision_seconds_bucket[1m])) by (le))` at load end.
+- It also saves the raw `/metrics`.
+- `bench/promstat` turns the bucket counts into the bucket verdict and fails unless the p99 bucket's upper bound is < 1 ms.

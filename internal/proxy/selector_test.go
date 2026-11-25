@@ -54,7 +54,7 @@ func TestHashRingSkipsNonRoutable(t *testing.T) {
 			snap := withHealth(base, tt.health...)
 			for k := 0; k < 2000; k++ {
 				key := fmt.Sprintf("key-%d", k)
-				b, err := (HashRing{}).Select(snap, key)
+				b, _, err := (HashRing{}).Select(snap, key)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -73,7 +73,7 @@ func TestHashRingSkipsNonRoutable(t *testing.T) {
 func TestHashRingAllDownIs503(t *testing.T) {
 	D, R := pool.Down, pool.Recovering
 	snap := withHealth(ringSnapshot(t, 3), D, R, D)
-	if _, err := (HashRing{}).Select(snap, "k"); err != ErrNoBackends {
+	if _, _, err := (HashRing{}).Select(snap, "k"); err != ErrNoBackends {
 		t.Fatalf("Select err = %v, want ErrNoBackends", err)
 	}
 	if _, err := (HashRing{}).Retry(snap, "k", "b0"); err != ErrNoBackends {
@@ -97,7 +97,7 @@ func TestHashRingRetry(t *testing.T) {
 			snap := withHealth(base, tt.health...)
 			for k := 0; k < 2000; k++ {
 				key := fmt.Sprintf("key-%d", k)
-				first, err := (HashRing{}).Select(snap, key)
+				first, _, err := (HashRing{}).Select(snap, key)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -118,7 +118,7 @@ func TestHashRingRetry(t *testing.T) {
 						h[i] = pool.Down
 					}
 				}
-				after, err := (HashRing{}).Select(snap.WithHealth(h), key)
+				after, _, err := (HashRing{}).Select(snap.WithHealth(h), key)
 				if err != nil || after.ID != second.ID {
 					t.Fatalf("key %q: after failover Select = %v (%v), Retry said %s", key, after, err, second.ID)
 				}
@@ -152,8 +152,8 @@ func TestHashRingAffinityUnderHealthChanges(t *testing.T) {
 		}
 		for k := 0; k < 200; k++ {
 			key := fmt.Sprintf("t%d-k%d", trial, k)
-			owner, _ := (HashRing{}).Select(base, key)
-			got, err := (HashRing{}).Select(snap, key)
+			owner, _, _ := (HashRing{}).Select(base, key)
+			got, _, err := (HashRing{}).Select(snap, key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -179,7 +179,7 @@ func TestHashRingSelectAllocs(t *testing.T) {
 	keys := []string{"a", "b", "c", "d", "e", "f"}
 	allocs := testing.AllocsPerRun(1000, func() {
 		for _, k := range keys {
-			if _, err := (HashRing{}).Select(snap, k); err != nil {
+			if _, _, err := (HashRing{}).Select(snap, k); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -207,7 +207,7 @@ func TestRoundRobinSkipsNonRoutable(t *testing.T) {
 			var rr RoundRobin
 			seen := map[string]bool{}
 			for i := 0; i < 40; i++ {
-				b, err := rr.Select(snap, "")
+				b, _, err := rr.Select(snap, "")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -231,7 +231,7 @@ func TestRoundRobinSkipsNonRoutable(t *testing.T) {
 			}
 		})
 	}
-	if _, err := (&RoundRobin{}).Select(base.WithHealth([]pool.State{D, D, D, D}), ""); err != ErrNoBackends {
+	if _, _, err := (&RoundRobin{}).Select(base.WithHealth([]pool.State{D, D, D, D}), ""); err != ErrNoBackends {
 		t.Errorf("all down: err = %v, want ErrNoBackends", err)
 	}
 }
@@ -303,4 +303,68 @@ func TestRetryable(t *testing.T) {
 	if on.retryable(r) {
 		t.Error("chunked PUT is retryable")
 	}
+}
+
+// TestSelectFailoverFlag checks the failover result that lb_failovers_total
+// counts: true exactly when the backend the selector would normally pick was
+// not routable (DOWN or RECOVERING) and was skipped. SUSPECT is routable, so
+// it is never a failover.
+func TestSelectFailoverFlag(t *testing.T) {
+	U, S, D, R := pool.Up, pool.Suspect, pool.Down, pool.Recovering
+	const key = "failover-flag-key"
+	base := ringSnapshot(t, 4)
+	o := indexOf(base, mustSelect(t, base, key).ID)
+	tests := []struct {
+		name        string
+		ownerState  pool.State
+		othersState pool.State
+		want        bool
+	}{
+		{"owner UP", U, U, false},
+		{"owner SUSPECT", S, U, false},
+		{"owner DOWN", D, U, true},
+		{"owner RECOVERING", R, U, true},
+		{"owner UP, others DOWN", U, D, false},
+	}
+	for _, tt := range tests {
+		t.Run("hashring/"+tt.name, func(t *testing.T) {
+			h := []pool.State{tt.othersState, tt.othersState, tt.othersState, tt.othersState}
+			h[o] = tt.ownerState
+			b, failover, err := (HashRing{}).Select(base.WithHealth(h), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failover != tt.want {
+				t.Errorf("failover = %v, want %v (picked %s)", failover, tt.want, b.ID)
+			}
+		})
+		t.Run("roundrobin/"+tt.name, func(t *testing.T) {
+			// The first Select starts at index 0: make that the "owner".
+			h := []pool.State{tt.othersState, tt.othersState, tt.othersState, tt.othersState}
+			h[0] = tt.ownerState
+			var rr RoundRobin
+			_, failover, err := rr.Select(base.WithHealth(h), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failover != tt.want {
+				t.Errorf("failover = %v, want %v", failover, tt.want)
+			}
+		})
+	}
+	t.Run("no backends is an error, not a failover", func(t *testing.T) {
+		_, failover, err := (HashRing{}).Select(base.WithHealth([]pool.State{D, D, D, D}), key)
+		if err != ErrNoBackends || failover {
+			t.Errorf("got failover=%v err=%v, want false, ErrNoBackends", failover, err)
+		}
+	})
+}
+
+func mustSelect(t *testing.T, snap *pool.Snapshot, key string) *pool.Backend {
+	t.Helper()
+	b, _, err := (HashRing{}).Select(snap, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

@@ -44,7 +44,7 @@ func newLB(t *testing.T, debug bool, addrs ...string) *httptest.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session, cfg.Retry))
+	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session, cfg.Retry, nil))
 	t.Cleanup(lb.Close)
 	return lb
 }
@@ -185,7 +185,7 @@ func TestEmptySnapshotIs503(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			h := proxy.NewHandler(pool.New(tt.snap), &proxy.RoundRobin{}, config.Session{}, config.Default().Retry)
+			h := proxy.NewHandler(pool.New(tt.snap), &proxy.RoundRobin{}, config.Session{}, config.Default().Retry, nil)
 			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 			if rec.Code != http.StatusServiceUnavailable {
 				t.Errorf("status = %d, want 503", rec.Code)
@@ -203,7 +203,7 @@ func TestSnapshotSwapRebuildsHandlers(t *testing.T) {
 	snapA, _ := proxy.NewSnapshot([]config.Backend{{ID: "A", Addr: addr(a)}}, tr, proxy.Options{Debug: true, VNodes: 150})
 	snapB, _ := proxy.NewSnapshot([]config.Backend{{ID: "B", Addr: addr(b)}}, tr, proxy.Options{Debug: true, VNodes: 150})
 	p := pool.New(snapA)
-	lb := httptest.NewServer(proxy.NewHandler(p, &proxy.RoundRobin{}, cfg.Session, cfg.Retry))
+	lb := httptest.NewServer(proxy.NewHandler(p, &proxy.RoundRobin{}, cfg.Session, cfg.Retry, nil))
 	t.Cleanup(lb.Close)
 
 	resp, _ := get(t, lb.URL, nil)
@@ -230,7 +230,7 @@ func TestServeGracefulDrain(t *testing.T) {
 	tr := proxy.NewTransport(cfg.Proxy)
 	t.Cleanup(tr.CloseIdleConnections)
 	snap, _ := proxy.NewSnapshot([]config.Backend{{ID: "s", Addr: addr(slow)}}, tr, proxy.Options{Debug: false, VNodes: 150})
-	h := proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session, cfg.Retry)
+	h := proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session, cfg.Retry, nil)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -295,7 +295,7 @@ func TestRoundRobinSelect(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rr := &proxy.RoundRobin{}
 			for i, want := range tt.want {
-				b, err := rr.Select(tt.snap, "ignored")
+				b, _, err := rr.Select(tt.snap, "ignored")
 				if want == "" {
 					if err != proxy.ErrNoBackends {
 						t.Fatalf("call %d: err = %v, want ErrNoBackends", i, err)
@@ -324,7 +324,7 @@ func TestRoundRobinConcurrentIsEven(t *testing.T) {
 			defer wg.Done()
 			local := map[string]int{}
 			for i := 0; i < perG; i++ {
-				b, err := rr.Select(snap, "")
+				b, _, err := rr.Select(snap, "")
 				if err != nil {
 					t.Error(err)
 					return

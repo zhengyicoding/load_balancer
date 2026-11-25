@@ -12,8 +12,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/zhengyicoding/load_balancer/internal/config"
+
 	"github.com/zhengyicoding/load_balancer/internal/hashring"
+	"github.com/zhengyicoding/load_balancer/internal/metrics"
 	"github.com/zhengyicoding/load_balancer/internal/pool"
 )
 
@@ -47,17 +50,31 @@ type Options struct {
 	// 502/503/504 response. It is called on the request path and must not
 	// block (health.Checker.ReportFailure never does).
 	Report func(id string)
+	// Metrics receives each backend's request and upstream metrics. If nil, a
+	// private registry is used and nothing is exported.
+	Metrics *metrics.Metrics
+}
+
+// discardMetrics returns m, or Metrics on a throwaway registry if m is nil, so
+// the request path never checks for nil.
+func discardMetrics(m *metrics.Metrics) *metrics.Metrics {
+	if m == nil {
+		return metrics.New(prometheus.NewRegistry())
+	}
+	return m
 }
 
 // NewSnapshot builds a snapshot whose backends each carry their own
 // ReverseProxy, all sharing tr, plus a hash ring with opts.VNodes points per
 // backend. This is the only place the ring is built; the request path only
-// reads it. Every backend starts UP.
+// reads it. Each backend's metric handles are resolved here too, so recording
+// a request never looks up a label. Every backend starts UP.
 func NewSnapshot(backends []config.Backend, tr http.RoundTripper, opts Options) (*pool.Snapshot, error) {
 	report := opts.Report
 	if report == nil {
 		report = func(string) {}
 	}
+	m := discardMetrics(opts.Metrics)
 	built := make([]pool.Backend, 0, len(backends))
 	ids := make([]string, 0, len(backends))
 	for _, cb := range backends {
@@ -69,7 +86,7 @@ func NewSnapshot(backends []config.Backend, tr http.RoundTripper, opts Options) 
 			ID:      cb.ID,
 			Addr:    cb.Addr,
 			URL:     target,
-			Handler: newBackendProxy(cb.ID, target, tr, opts.Debug, report),
+			Handler: newBackendProxy(cb.ID, target, tr, opts.Debug, report, m.ForBackend(cb.ID)),
 		})
 		ids = append(ids, cb.ID)
 	}
@@ -80,14 +97,23 @@ func NewSnapshot(backends []config.Backend, tr http.RoundTripper, opts Options) 
 	return pool.NewSnapshot(built, ring), nil
 }
 
-func newBackendProxy(id string, target *url.URL, tr http.RoundTripper, debug bool, report func(string)) http.Handler {
+// newBackendProxy builds backend id's ReverseProxy. lb_requests_total is
+// recorded in exactly one place per request:
+//   - ModifyResponse, for a request that got an upstream response. It always
+//     returns nil, so ReverseProxy never also calls ErrorHandler for that
+//     response; a non-nil return would count the request a second time (502).
+//   - ErrorHandler, when the round trip failed and no retry follows.
+//   - Handler.ServeHTTP, for its own 503 (no backend) and the 502 when a retry
+//     finds no second backend.
+func newBackendProxy(id string, target *url.URL, tr http.RoundTripper, debug bool, report func(string), bm *metrics.Backend) http.Handler {
 	return &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			// Overwrites any client-supplied X-Forwarded-* rather than appending.
 			r.SetXForwarded()
 		},
-		Transport: tr,
+		Transport: &timedTransport{rt: tr, obs: bm.Upstream()},
+		// Must always return nil; see above.
 		ModifyResponse: func(resp *http.Response) error {
 			switch resp.StatusCode {
 			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
@@ -98,22 +124,46 @@ func newBackendProxy(id string, target *url.URL, tr http.RoundTripper, debug boo
 			if debug {
 				resp.Header.Set(headerBackendID, id)
 			}
+			bm.Request(resp.StatusCode) // the code ReverseProxy now writes
 			return nil
 		},
 		// r is the inbound request. ReverseProxy has written nothing to w when
 		// this runs: headers and 1xx are only forwarded once a response starts.
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if r.Context().Err() == nil { // not the client going away
+			if r.Context().Err() != nil {
+				// The client went away; nothing it will read is written.
+				bm.Request(metrics.StatusClientClosed)
+			} else {
 				report(id)
 				if aw, ok := w.(*attemptWriter); ok && aw.retryable && isDialError(err) {
-					aw.retry = true // Handler retries on another backend; write nothing
+					// Handler retries on another backend; write and count
+					// nothing. last lets Handler count the 502 against this
+					// backend if no second backend is left.
+					aw.retry, aw.last = true, bm
 					return
 				}
+				bm.Request(http.StatusBadGateway)
 			}
 			w.Header().Set(headerRequestID, r.Header.Get(headerRequestID))
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
+}
+
+// timedTransport observes lb_upstream_duration_seconds for one backend: from
+// RoundTrip start (connection acquisition and dial included) to response
+// headers or error. Body streaming is not included. It wraps the shared
+// Transport, so connection pooling is unchanged, and allocates nothing.
+type timedTransport struct {
+	rt  http.RoundTripper
+	obs prometheus.Observer
+}
+
+func (t *timedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	start := time.Now()
+	resp, err := t.rt.RoundTrip(r)
+	t.obs.Observe(time.Since(start).Seconds())
+	return resp, err
 }
 
 // isDialError reports whether err happened while dialing the backend: refused,
@@ -130,8 +180,9 @@ func isDialError(err error) bool {
 // retry instead of writing a 502 when the attempt may be retried.
 type attemptWriter struct {
 	http.ResponseWriter
-	retryable bool // this attempt may be retried
-	retry     bool // set by ErrorHandler: retry, nothing was written
+	retryable bool             // this attempt may be retried
+	retry     bool             // set by ErrorHandler: retry, nothing was written
+	last      *metrics.Backend // set with retry: the backend whose attempt failed
 }
 
 // Unwrap lets http.ResponseController (used by ReverseProxy to flush and
@@ -142,15 +193,20 @@ var attemptWriters = sync.Pool{New: func() any { return new(attemptWriter) }}
 
 // Handler routes each request to a backend chosen by its Selector.
 type Handler struct {
-	pool  *pool.Pool
-	sel   Selector
-	sess  config.Session
-	retry config.Retry
+	pool    *pool.Pool
+	sel     Selector
+	sess    config.Session
+	retry   config.Retry
+	m       *metrics.Metrics
+	routing prometheus.Histogram
 }
 
 // NewHandler returns a Handler reading backends from p and choosing with sel.
-func NewHandler(p *pool.Pool, sel Selector, sess config.Session, retry config.Retry) *Handler {
-	return &Handler{pool: p, sel: sel, sess: sess, retry: retry}
+// m receives the routing, retry, failover and no-backend metrics; if nil they
+// go to a private registry.
+func NewHandler(p *pool.Pool, sel Selector, sess config.Session, retry config.Retry, m *metrics.Metrics) *Handler {
+	m = discardMetrics(m)
+	return &Handler{pool: p, sel: sel, sess: sess, retry: retry, m: m, routing: m.Routing()}
 }
 
 // ServeHTTP extracts the session key, loads the snapshot, selects a routable
@@ -161,11 +217,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := sessionKey(w, r, h.sess.SetCookie)
 
 	snap := h.pool.Load()
-	b, err := h.sel.Select(snap, key)
+	// lb_routing_decision_seconds times Select and nothing else: key
+	// extraction and the snapshot load are before the first clock read, and
+	// the error check and everything upstream are after the second.
+	t0 := time.Now()
+	b, failover, err := h.sel.Select(snap, key)
+	h.routing.Observe(time.Since(t0).Seconds())
 	if err != nil {
+		h.m.NoBackendAvailable()
 		w.Header().Set(headerRequestID, id)
 		http.Error(w, "no backend available", http.StatusServiceUnavailable)
 		return
+	}
+	if failover {
+		h.m.Failover()
 	}
 
 	aw := attemptWriters.Get().(*attemptWriter)
@@ -176,8 +241,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the retry is dispatched on the freshest health view.
 		aw.retry, aw.retryable = false, false
 		if b2, err := h.sel.Retry(h.pool.Load(), key, b.ID); err == nil {
+			h.m.Retry()
 			b2.Handler.ServeHTTP(aw, r)
 		} else {
+			aw.last.Request(http.StatusBadGateway)
 			w.Header().Set(headerRequestID, id)
 			w.WriteHeader(http.StatusBadGateway)
 		}

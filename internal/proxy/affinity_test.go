@@ -28,7 +28,7 @@ func newHashLB(t *testing.T, n int, sess config.Session) *httptest.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), proxy.HashRing{}, cfg.Session, cfg.Retry))
+	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), proxy.HashRing{}, cfg.Session, cfg.Retry, nil))
 	t.Cleanup(lb.Close)
 	return lb
 }

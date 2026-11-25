@@ -45,6 +45,7 @@ backends:
 		{"idle conns too low", "proxy: {max_idle_conns_per_host: 99}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "max_idle_conns_per_host"},
 		{"missing id", "backends:\n  - {addr: 'h:1'}\n", "id is required"},
 		{"duplicate id", "backends:\n  - {id: a, addr: 'h:1'}\n  - {id: a, addr: 'h:2'}\n", "duplicate id"},
+		{"reserved id", "backends:\n  - {id: none, addr: 'h:1'}\n", "reserved"},
 		{"duplicate addr", "backends:\n  - {id: a, addr: 'h:1'}\n  - {id: b, addr: 'h:1'}\n", "duplicate addr"},
 		{"addr no port", "backends:\n  - {id: a, addr: host}\n", "addr"},
 		{"addr with scheme", "backends:\n  - {id: a, addr: 'http://h:80'}\n", "addr"},
