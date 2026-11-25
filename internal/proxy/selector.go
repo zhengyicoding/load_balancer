@@ -1,12 +1,13 @@
 // Package proxy implements the reverse proxy and backend selection.
 //
-// Session key extraction (M3) and retry (M4) will live here too.
+// Session key extraction lives here too, and retry will in M4.
 package proxy
 
 import (
 	"errors"
 	"sync/atomic"
 
+	"github.com/zhengyicoding/load_balancer/internal/hashring"
 	"github.com/zhengyicoding/load_balancer/internal/pool"
 )
 
@@ -32,4 +33,17 @@ func (r *RoundRobin) Select(snap *pool.Snapshot, _ string) (*pool.Backend, error
 	}
 	i := (r.n.Add(1) - 1) % uint64(len(snap.Backends))
 	return &snap.Backends[i], nil
+}
+
+// HashRing routes each key to its owner on the snapshot's consistent-hash ring.
+// It holds no state: the ring is built with the snapshot, never here.
+type HashRing struct{}
+
+// Select implements Selector.
+func (HashRing) Select(snap *pool.Snapshot, key string) (*pool.Backend, error) {
+	if snap == nil || len(snap.Backends) == 0 || snap.Ring == nil {
+		return nil, ErrNoBackends
+	}
+	ring := snap.Ring
+	return &snap.Backends[ring.Owner(ring.Lookup(hashring.Hash(key)))], nil
 }

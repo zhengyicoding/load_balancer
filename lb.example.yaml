@@ -7,6 +7,11 @@ proxy:
   response_header_timeout: 5s
   max_idle_conns_per_host: 100 # must be >= 100
   shutdown_timeout: 10s
+routing:
+  selector: hashring # hashring (consistent hashing, default) | roundrobin
+  vnodes: 150 # virtual nodes per backend, 1-10000
+session:
+  set_cookie: true # issue LB_SESSION when there is no cookie and no X-Session-ID; false = route by client IP
 backends:
   - id: b1
     addr: 127.0.0.1:9001

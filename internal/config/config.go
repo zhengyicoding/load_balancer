@@ -28,17 +28,45 @@ type Proxy struct {
 	ShutdownTimeout       time.Duration `yaml:"shutdown_timeout"`
 }
 
+// Selector names accepted in routing.selector.
+const (
+	SelectorHashRing   = "hashring"
+	SelectorRoundRobin = "roundrobin"
+)
+
+// Routing chooses how a backend is picked for each request.
+type Routing struct {
+	Selector string `yaml:"selector"` // hashring (default) | roundrobin
+	VNodes   int    `yaml:"vnodes"`   // virtual nodes per backend on the hash ring
+}
+
+// Session controls session-key handling.
+type Session struct {
+	// SetCookie makes the LB issue an LB_SESSION cookie to requests that have
+	// neither the cookie nor an X-Session-ID header. When false, such requests
+	// are routed by client IP instead.
+	SetCookie bool `yaml:"set_cookie"`
+}
+
 // Config is the top-level LB configuration.
 type Config struct {
 	Listen        string    `yaml:"listen"`
 	MetricsListen string    `yaml:"metrics_listen"` // Prometheus /metrics listener
 	Debug         bool      `yaml:"debug"`          // enables the X-Backend-ID response header
 	Proxy         Proxy     `yaml:"proxy"`
+	Routing       Routing   `yaml:"routing"`
+	Session       Session   `yaml:"session"`
 	Backends      []Backend `yaml:"backends"`
 }
 
 // Minimum idle connections per host required by SPEC.md §4.1.
 const minMaxIdleConnsPerHost = 100
+
+// Bounds for routing.vnodes.
+const (
+	DefaultVNodes = 150
+	maxVNodes     = 10000
+)
 
 // Default returns a Config with defaults applied and no backends.
 func Default() Config {
@@ -51,6 +79,8 @@ func Default() Config {
 			MaxIdleConnsPerHost:   100,
 			ShutdownTimeout:       10 * time.Second,
 		},
+		Routing: Routing{Selector: SelectorHashRing, VNodes: DefaultVNodes},
+		Session: Session{SetCookie: true},
 	}
 }
 
@@ -101,6 +131,14 @@ func (c *Config) Validate() error {
 	}
 	if c.Proxy.MaxIdleConnsPerHost < minMaxIdleConnsPerHost {
 		add("proxy.max_idle_conns_per_host must be >= %d", minMaxIdleConnsPerHost)
+	}
+	switch c.Routing.Selector {
+	case SelectorHashRing, SelectorRoundRobin:
+	default:
+		add("routing.selector %q: must be %q or %q", c.Routing.Selector, SelectorHashRing, SelectorRoundRobin)
+	}
+	if c.Routing.VNodes < 1 || c.Routing.VNodes > maxVNodes {
+		add("routing.vnodes must be 1-%d, got %d", maxVNodes, c.Routing.VNodes)
 	}
 
 	if len(c.Backends) == 0 {

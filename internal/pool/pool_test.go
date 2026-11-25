@@ -20,7 +20,7 @@ func TestNewSnapshotCopies(t *testing.T) {
 			for i, id := range tt.ids {
 				in[i] = Backend{ID: id}
 			}
-			s := NewSnapshot(in)
+			s := NewSnapshot(in, nil)
 			if len(s.Backends) != len(tt.ids) {
 				t.Fatalf("len = %d, want %d", len(s.Backends), len(tt.ids))
 			}
@@ -37,8 +37,8 @@ func TestNewSnapshotCopies(t *testing.T) {
 }
 
 func TestPoolLoadStore(t *testing.T) {
-	a := NewSnapshot([]Backend{{ID: "a"}})
-	b := NewSnapshot([]Backend{{ID: "b"}, {ID: "c"}})
+	a := NewSnapshot([]Backend{{ID: "a"}}, nil)
+	b := NewSnapshot([]Backend{{ID: "b"}, {ID: "c"}}, nil)
 	tests := []struct {
 		name  string
 		store *Snapshot
@@ -61,14 +61,14 @@ func TestPoolLoadStore(t *testing.T) {
 }
 
 func TestPoolConcurrentStoreLoad(t *testing.T) {
-	p := New(NewSnapshot([]Backend{{ID: "x"}}))
+	p := New(NewSnapshot([]Backend{{ID: "x"}}, nil))
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 1000; j++ {
-				p.Store(NewSnapshot([]Backend{{ID: "y"}, {ID: "z"}}))
+				p.Store(NewSnapshot([]Backend{{ID: "y"}, {ID: "z"}}, nil))
 			}
 		}()
 		go func() {

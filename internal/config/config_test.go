@@ -50,6 +50,14 @@ backends:
 		{"addr empty host", "backends:\n  - {id: a, addr: ':80'}\n", "host is required"},
 		{"addr port zero", "backends:\n  - {id: a, addr: 'h:0'}\n", "port must be"},
 		{"addr port too big", "backends:\n  - {id: a, addr: 'h:65536'}\n", "port must be"},
+		{"routing roundrobin", "routing: {selector: roundrobin}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"routing full", "routing: {selector: hashring, vnodes: 10000}\nsession: {set_cookie: false}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"bad selector", "routing: {selector: random}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "routing.selector"},
+		{"empty selector", "routing: {selector: ''}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "routing.selector"},
+		{"vnodes zero", "routing: {vnodes: 0}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "routing.vnodes"},
+		{"vnodes too big", "routing: {vnodes: 10001}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "routing.vnodes"},
+		{"unknown routing field", "routing: {replicas: 3}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "replicas"},
+		{"unknown session field", "session: {ttl: 3}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "ttl"},
 		{"addr port not numeric", "backends:\n  - {id: a, addr: 'h:http'}\n", "port must be"},
 	}
 	for _, tt := range tests {
@@ -90,6 +98,9 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 		{"header default", cfg.Proxy.ResponseHeaderTimeout, 5 * time.Second},
 		{"idle default", cfg.Proxy.MaxIdleConnsPerHost, 100},
 		{"shutdown override", cfg.Proxy.ShutdownTimeout, 3 * time.Second},
+		{"selector default", cfg.Routing.Selector, "hashring"},
+		{"vnodes default", cfg.Routing.VNodes, 150},
+		{"set_cookie default", cfg.Session.SetCookie, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

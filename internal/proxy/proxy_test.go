@@ -40,11 +40,11 @@ func newLB(t *testing.T, debug bool, addrs ...string) *httptest.Server {
 	}
 	tr := proxy.NewTransport(cfg.Proxy)
 	t.Cleanup(tr.CloseIdleConnections)
-	snap, err := proxy.NewSnapshot(cfg.Backends, tr, debug)
+	snap, err := proxy.NewSnapshot(cfg.Backends, tr, debug, cfg.Routing.VNodes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}))
+	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session))
 	t.Cleanup(lb.Close)
 	return lb
 }
@@ -179,13 +179,13 @@ func TestEmptySnapshotIs503(t *testing.T) {
 		name string
 		snap *pool.Snapshot
 	}{
-		{"empty snapshot", pool.NewSnapshot(nil)},
+		{"empty snapshot", pool.NewSnapshot(nil, nil)},
 		{"nil snapshot", nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			h := proxy.NewHandler(pool.New(tt.snap), &proxy.RoundRobin{})
+			h := proxy.NewHandler(pool.New(tt.snap), &proxy.RoundRobin{}, config.Session{})
 			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 			if rec.Code != http.StatusServiceUnavailable {
 				t.Errorf("status = %d, want 503", rec.Code)
@@ -200,10 +200,10 @@ func TestSnapshotSwapRebuildsHandlers(t *testing.T) {
 	tr := proxy.NewTransport(cfg.Proxy)
 	t.Cleanup(tr.CloseIdleConnections)
 
-	snapA, _ := proxy.NewSnapshot([]config.Backend{{ID: "A", Addr: addr(a)}}, tr, true)
-	snapB, _ := proxy.NewSnapshot([]config.Backend{{ID: "B", Addr: addr(b)}}, tr, true)
+	snapA, _ := proxy.NewSnapshot([]config.Backend{{ID: "A", Addr: addr(a)}}, tr, true, 150)
+	snapB, _ := proxy.NewSnapshot([]config.Backend{{ID: "B", Addr: addr(b)}}, tr, true, 150)
 	p := pool.New(snapA)
-	lb := httptest.NewServer(proxy.NewHandler(p, &proxy.RoundRobin{}))
+	lb := httptest.NewServer(proxy.NewHandler(p, &proxy.RoundRobin{}, cfg.Session))
 	t.Cleanup(lb.Close)
 
 	resp, _ := get(t, lb.URL, nil)
@@ -229,8 +229,8 @@ func TestServeGracefulDrain(t *testing.T) {
 	cfg := config.Default()
 	tr := proxy.NewTransport(cfg.Proxy)
 	t.Cleanup(tr.CloseIdleConnections)
-	snap, _ := proxy.NewSnapshot([]config.Backend{{ID: "s", Addr: addr(slow)}}, tr, false)
-	h := proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{})
+	snap, _ := proxy.NewSnapshot([]config.Backend{{ID: "s", Addr: addr(slow)}}, tr, false, 150)
+	h := proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -279,7 +279,7 @@ func TestRoundRobinSelect(t *testing.T) {
 		for i, id := range ids {
 			bs[i] = pool.Backend{ID: id}
 		}
-		return pool.NewSnapshot(bs)
+		return pool.NewSnapshot(bs, nil)
 	}
 	tests := []struct {
 		name string
@@ -311,7 +311,7 @@ func TestRoundRobinSelect(t *testing.T) {
 }
 
 func TestRoundRobinConcurrentIsEven(t *testing.T) {
-	snap := pool.NewSnapshot([]pool.Backend{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}})
+	snap := pool.NewSnapshot([]pool.Backend{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}}, nil)
 	rr := &proxy.RoundRobin{}
 	const goroutines, perG = 8, 1000 // 8000 total, divisible by 4
 

@@ -7,6 +7,11 @@ proxy:
   response_header_timeout: 5s
   max_idle_conns_per_host: 100
   shutdown_timeout: 10s
+routing:
+  selector: hashring
+  vnodes: 150
+session:
+  set_cookie: true
 backends:
   - {id: b1, addr: "backend1:9000"}
   - {id: b2, addr: "backend2:9000"}

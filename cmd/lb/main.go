@@ -25,11 +25,15 @@ func main() {
 	}
 
 	tr := proxy.NewTransport(cfg.Proxy)
-	snap, err := proxy.NewSnapshot(cfg.Backends, tr, cfg.Debug)
+	snap, err := proxy.NewSnapshot(cfg.Backends, tr, cfg.Debug, cfg.Routing.VNodes)
 	if err != nil {
 		log.Fatalf("lb: %v", err)
 	}
-	handler := proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{})
+	var sel proxy.Selector = proxy.HashRing{}
+	if cfg.Routing.Selector == config.SelectorRoundRobin {
+		sel = &proxy.RoundRobin{}
+	}
+	handler := proxy.NewHandler(pool.New(snap), sel, cfg.Session)
 
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -55,8 +59,8 @@ func main() {
 		merr <- err
 	}()
 
-	log.Printf("lb listening on %s (metrics on %s) with %d backends (debug=%v)",
-		ln.Addr(), mln.Addr(), len(cfg.Backends), cfg.Debug)
+	log.Printf("lb listening on %s (metrics on %s) with %d backends (selector=%s vnodes=%d debug=%v)",
+		ln.Addr(), mln.Addr(), len(cfg.Backends), cfg.Routing.Selector, cfg.Routing.VNodes, cfg.Debug)
 	err = proxy.Serve(ctx, ln, handler, cfg.Proxy.ShutdownTimeout)
 	cancel()
 	if me := <-merr; err == nil {
