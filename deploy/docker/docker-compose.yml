@@ -47,7 +47,9 @@ services:
         CMD: lb
     command: ["-config", "/etc/lb/lb.yaml"]
     volumes:
-      - ./lb.yaml:/etc/lb/lb.yaml:ro
+      # LB_CONFIG selects the file in this directory (default lb.yaml; the failover
+      # negative control uses lb.retry-off.yaml).
+      - ./${LB_CONFIG:-lb.yaml}:/etc/lb/lb.yaml:ro
     ports:
       - "8080:8080"
       - "127.0.0.1:9100:9100" # metrics, localhost only (debugging)

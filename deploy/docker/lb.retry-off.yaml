@@ -1,0 +1,30 @@
+# Negative control for bench/failover.sh (RETRY=off): identical to lb.yaml except
+# retry.enabled is false, so failures during failover reach the client and
+# the analyzer must report them. Selected with LB_CONFIG=lb.retry-off.yaml.
+listen: ":8080"
+metrics_listen: ":9100"
+debug: false
+proxy:
+  dial_timeout: 500ms
+  response_header_timeout: 5s
+  max_idle_conns_per_host: 100
+  shutdown_timeout: 10s
+routing:
+  selector: hashring
+  vnodes: 150
+session:
+  set_cookie: true
+health:
+  interval: 500ms
+  timeout: 300ms
+  jitter: 0.1
+  path: /healthz
+retry:
+  enabled: false
+  methods: [GET, HEAD, PUT, DELETE, OPTIONS]
+backends:
+  - {id: b1, addr: "backend1:9000"}
+  - {id: b2, addr: "backend2:9000"}
+  - {id: b3, addr: "backend3:9000"}
+  - {id: b4, addr: "backend4:9000"}
+  - {id: b5, addr: "backend5:9000"}

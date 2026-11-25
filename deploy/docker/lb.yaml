@@ -12,6 +12,14 @@ routing:
   vnodes: 150
 session:
   set_cookie: true
+health:
+  interval: 500ms
+  timeout: 300ms
+  jitter: 0.1
+  path: /healthz
+retry:
+  enabled: true
+  methods: [GET, HEAD, PUT, DELETE, OPTIONS]
 backends:
   - {id: b1, addr: "backend1:9000"}
   - {id: b2, addr: "backend2:9000"}

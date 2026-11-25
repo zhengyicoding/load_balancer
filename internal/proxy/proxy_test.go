@@ -40,11 +40,11 @@ func newLB(t *testing.T, debug bool, addrs ...string) *httptest.Server {
 	}
 	tr := proxy.NewTransport(cfg.Proxy)
 	t.Cleanup(tr.CloseIdleConnections)
-	snap, err := proxy.NewSnapshot(cfg.Backends, tr, debug, cfg.Routing.VNodes)
+	snap, err := proxy.NewSnapshot(cfg.Backends, tr, proxy.Options{Debug: debug, VNodes: cfg.Routing.VNodes})
 	if err != nil {
 		t.Fatal(err)
 	}
-	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session))
+	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session, cfg.Retry))
 	t.Cleanup(lb.Close)
 	return lb
 }
@@ -185,7 +185,7 @@ func TestEmptySnapshotIs503(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			h := proxy.NewHandler(pool.New(tt.snap), &proxy.RoundRobin{}, config.Session{})
+			h := proxy.NewHandler(pool.New(tt.snap), &proxy.RoundRobin{}, config.Session{}, config.Default().Retry)
 			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 			if rec.Code != http.StatusServiceUnavailable {
 				t.Errorf("status = %d, want 503", rec.Code)
@@ -200,10 +200,10 @@ func TestSnapshotSwapRebuildsHandlers(t *testing.T) {
 	tr := proxy.NewTransport(cfg.Proxy)
 	t.Cleanup(tr.CloseIdleConnections)
 
-	snapA, _ := proxy.NewSnapshot([]config.Backend{{ID: "A", Addr: addr(a)}}, tr, true, 150)
-	snapB, _ := proxy.NewSnapshot([]config.Backend{{ID: "B", Addr: addr(b)}}, tr, true, 150)
+	snapA, _ := proxy.NewSnapshot([]config.Backend{{ID: "A", Addr: addr(a)}}, tr, proxy.Options{Debug: true, VNodes: 150})
+	snapB, _ := proxy.NewSnapshot([]config.Backend{{ID: "B", Addr: addr(b)}}, tr, proxy.Options{Debug: true, VNodes: 150})
 	p := pool.New(snapA)
-	lb := httptest.NewServer(proxy.NewHandler(p, &proxy.RoundRobin{}, cfg.Session))
+	lb := httptest.NewServer(proxy.NewHandler(p, &proxy.RoundRobin{}, cfg.Session, cfg.Retry))
 	t.Cleanup(lb.Close)
 
 	resp, _ := get(t, lb.URL, nil)
@@ -229,8 +229,8 @@ func TestServeGracefulDrain(t *testing.T) {
 	cfg := config.Default()
 	tr := proxy.NewTransport(cfg.Proxy)
 	t.Cleanup(tr.CloseIdleConnections)
-	snap, _ := proxy.NewSnapshot([]config.Backend{{ID: "s", Addr: addr(slow)}}, tr, false, 150)
-	h := proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session)
+	snap, _ := proxy.NewSnapshot([]config.Backend{{ID: "s", Addr: addr(slow)}}, tr, proxy.Options{Debug: false, VNodes: 150})
+	h := proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session, cfg.Retry)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

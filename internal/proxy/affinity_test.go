@@ -24,11 +24,11 @@ func newHashLB(t *testing.T, n int, sess config.Session) *httptest.Server {
 	}
 	tr := proxy.NewTransport(cfg.Proxy)
 	t.Cleanup(tr.CloseIdleConnections)
-	snap, err := proxy.NewSnapshot(cfg.Backends, tr, true, cfg.Routing.VNodes)
+	snap, err := proxy.NewSnapshot(cfg.Backends, tr, proxy.Options{Debug: true, VNodes: cfg.Routing.VNodes})
 	if err != nil {
 		t.Fatal(err)
 	}
-	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), proxy.HashRing{}, cfg.Session))
+	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), proxy.HashRing{}, cfg.Session, cfg.Retry))
 	t.Cleanup(lb.Close)
 	return lb
 }

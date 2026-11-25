@@ -12,6 +12,14 @@ routing:
   vnodes: 150 # virtual nodes per backend, 1-10000
 session:
   set_cookie: true # issue LB_SESSION when there is no cookie and no X-Session-ID; false = route by client IP
+health: # active probes; thresholds (2 fails → DOWN, 3 OKs → UP, 3 passive in 5 s → DOWN) are fixed
+  interval: 500ms # ±jitter between probes of one backend
+  timeout: 300ms # must be < interval
+  jitter: 0.1 # 0 ≤ jitter < 1
+  path: /healthz
+retry: # one retry on dial errors (refused, dial timeout, DNS), only for these methods and bodyless requests
+  enabled: true
+  methods: [GET, HEAD, PUT, DELETE, OPTIONS]
 backends:
   - id: b1
     addr: 127.0.0.1:9001

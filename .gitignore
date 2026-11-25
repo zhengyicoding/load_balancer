@@ -5,3 +5,4 @@ tla/states/
 *.tfstate.*
 .terraform/
 *.out
+bench/out/

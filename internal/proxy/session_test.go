@@ -240,9 +240,24 @@ func BenchmarkSessionKey(b *testing.B) {
 // BenchmarkRoute covers the per-request routing work: key extraction from a
 // cookie plus HashRing.Select (hash, binary search, owner lookup).
 func BenchmarkRoute(b *testing.B) {
-	for _, n := range []int{5, 50} {
-		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+	for _, tc := range []struct {
+		n    int
+		down bool
+	}{{5, false}, {50, false}, {5, true}, {50, true}} {
+		name := fmt.Sprintf("N=%d", tc.n)
+		if tc.down {
+			name += "/owner-down"
+		}
+		b.Run(name, func(b *testing.B) {
+			n := tc.n
 			snap := ringSnapshot(b, n)
+			if tc.down {
+				// Mark the cookie's owner DOWN so Select has to walk the ring.
+				owner, _ := (HashRing{}).Select(snap, "8f14e45fceea167a5a36dedd4bea2543")
+				h := make([]pool.State, n)
+				h[indexOf(snap, owner.ID)] = pool.Down
+				snap = snap.WithHealth(h)
+			}
 			p := pool.New(snap)
 			var sel Selector = HashRing{}
 			r := httptest.NewRequest(http.MethodGet, "/", nil)

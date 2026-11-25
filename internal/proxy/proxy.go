@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/zhengyicoding/load_balancer/internal/config"
@@ -37,11 +38,26 @@ func NewTransport(c config.Proxy) *http.Transport {
 	}
 }
 
+// Options configures the per-backend proxies built by NewSnapshot.
+type Options struct {
+	Debug  bool // add X-Backend-ID to responses
+	VNodes int  // hash-ring points per backend
+	// Report, if non-nil, is called with a backend's ID on every passive
+	// failure: a connection-level error (including dial errors) or a
+	// 502/503/504 response. It is called on the request path and must not
+	// block (health.Checker.ReportFailure never does).
+	Report func(id string)
+}
+
 // NewSnapshot builds a snapshot whose backends each carry their own
-// ReverseProxy, all sharing tr, plus a hash ring with vnodes points per backend.
-// This is the only place the ring is built; the request path only reads it.
-// When debug is true, responses get X-Backend-ID.
-func NewSnapshot(backends []config.Backend, tr http.RoundTripper, debug bool, vnodes int) (*pool.Snapshot, error) {
+// ReverseProxy, all sharing tr, plus a hash ring with opts.VNodes points per
+// backend. This is the only place the ring is built; the request path only
+// reads it. Every backend starts UP.
+func NewSnapshot(backends []config.Backend, tr http.RoundTripper, opts Options) (*pool.Snapshot, error) {
+	report := opts.Report
+	if report == nil {
+		report = func(string) {}
+	}
 	built := make([]pool.Backend, 0, len(backends))
 	ids := make([]string, 0, len(backends))
 	for _, cb := range backends {
@@ -53,18 +69,18 @@ func NewSnapshot(backends []config.Backend, tr http.RoundTripper, debug bool, vn
 			ID:      cb.ID,
 			Addr:    cb.Addr,
 			URL:     target,
-			Handler: newBackendProxy(cb.ID, target, tr, debug),
+			Handler: newBackendProxy(cb.ID, target, tr, opts.Debug, report),
 		})
 		ids = append(ids, cb.ID)
 	}
-	ring, err := hashring.New(ids, vnodes)
+	ring, err := hashring.New(ids, opts.VNodes)
 	if err != nil {
 		return nil, err
 	}
 	return pool.NewSnapshot(built, ring), nil
 }
 
-func newBackendProxy(id string, target *url.URL, tr http.RoundTripper, debug bool) http.Handler {
+func newBackendProxy(id string, target *url.URL, tr http.RoundTripper, debug bool, report func(string)) http.Handler {
 	return &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
@@ -73,6 +89,10 @@ func newBackendProxy(id string, target *url.URL, tr http.RoundTripper, debug boo
 		},
 		Transport: tr,
 		ModifyResponse: func(resp *http.Response) error {
+			switch resp.StatusCode {
+			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				report(id) // passed through to the client, never retried
+			}
 			// Set (not Add) so a backend-supplied value can't duplicate ours.
 			resp.Header.Set(headerRequestID, resp.Request.Header.Get(headerRequestID))
 			if debug {
@@ -80,27 +100,62 @@ func newBackendProxy(id string, target *url.URL, tr http.RoundTripper, debug boo
 			}
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+		// r is the inbound request. ReverseProxy has written nothing to w when
+		// this runs: headers and 1xx are only forwarded once a response starts.
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if r.Context().Err() == nil { // not the client going away
+				report(id)
+				if aw, ok := w.(*attemptWriter); ok && aw.retryable && isDialError(err) {
+					aw.retry = true // Handler retries on another backend; write nothing
+					return
+				}
+			}
 			w.Header().Set(headerRequestID, r.Header.Get(headerRequestID))
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
 }
 
+// isDialError reports whether err happened while dialing the backend: refused,
+// dial timeout, DNS failure, unreachable. No connection existed, so no byte of
+// the request can have been sent. Errors on an established connection (reset,
+// EOF, response-header timeout) are not dial errors.
+func isDialError(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// attemptWriter is how Handler and a backend's ErrorHandler talk without a
+// context value: Handler passes it as the ResponseWriter, and ErrorHandler sets
+// retry instead of writing a 502 when the attempt may be retried.
+type attemptWriter struct {
+	http.ResponseWriter
+	retryable bool // this attempt may be retried
+	retry     bool // set by ErrorHandler: retry, nothing was written
+}
+
+// Unwrap lets http.ResponseController (used by ReverseProxy to flush and
+// hijack) reach the underlying writer.
+func (a *attemptWriter) Unwrap() http.ResponseWriter { return a.ResponseWriter }
+
+var attemptWriters = sync.Pool{New: func() any { return new(attemptWriter) }}
+
 // Handler routes each request to a backend chosen by its Selector.
 type Handler struct {
-	pool *pool.Pool
-	sel  Selector
-	sess config.Session
+	pool  *pool.Pool
+	sel   Selector
+	sess  config.Session
+	retry config.Retry
 }
 
 // NewHandler returns a Handler reading backends from p and choosing with sel.
-func NewHandler(p *pool.Pool, sel Selector, sess config.Session) *Handler {
-	return &Handler{pool: p, sel: sel, sess: sess}
+func NewHandler(p *pool.Pool, sel Selector, sess config.Session, retry config.Retry) *Handler {
+	return &Handler{pool: p, sel: sel, sess: sess, retry: retry}
 }
 
-// ServeHTTP extracts the session key, loads the snapshot, selects a backend,
-// and calls its proxy.
+// ServeHTTP extracts the session key, loads the snapshot, selects a routable
+// backend, and calls its proxy. If that attempt fails with a dial error and
+// the request is retryable, it retries once on the next routable backend.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := requestID(r)
 	key := sessionKey(w, r, h.sess.SetCookie)
@@ -112,7 +167,40 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no backend available", http.StatusServiceUnavailable)
 		return
 	}
-	b.Handler.ServeHTTP(w, r)
+
+	aw := attemptWriters.Get().(*attemptWriter)
+	*aw = attemptWriter{ResponseWriter: w, retryable: h.retryable(r)}
+	b.Handler.ServeHTTP(aw, r)
+	if aw.retry {
+		// At most one retry: the second attempt is never retryable. Reload so
+		// the retry is dispatched on the freshest health view.
+		aw.retry, aw.retryable = false, false
+		if b2, err := h.sel.Retry(h.pool.Load(), key, b.ID); err == nil {
+			b2.Handler.ServeHTTP(aw, r)
+		} else {
+			w.Header().Set(headerRequestID, id)
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}
+	*aw = attemptWriter{}
+	attemptWriters.Put(aw)
+}
+
+// retryable reports whether r may be retried after a dial error: retry is on,
+// the method is allowed (idempotent by default), and there is no body. With
+// ContentLength 0, ReverseProxy sends no body upstream, so nothing of r is
+// consumed by the first attempt. Requests with a body are never retried: the
+// Transport closes the body on error, and buffering it is out of scope.
+func (h *Handler) retryable(r *http.Request) bool {
+	if !h.retry.Enabled || r.ContentLength != 0 {
+		return false
+	}
+	for _, m := range h.retry.Methods {
+		if m == r.Method {
+			return true
+		}
+	}
+	return false
 }
 
 // requestID returns r's X-Request-ID, generating and setting one if it is

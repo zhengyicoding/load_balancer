@@ -171,7 +171,7 @@ Model in `tla/LoadBalancer.tla`:
 - Variables: `alive` (ground truth), `view` (LB's health belief, using the §4.3 states), `assignment` (session → backend), `inflight`.
 - Actions: `Crash(b)`, `Recover(b)`, `Probe(b)` (updates `view` from `alive`), `PassiveFail(b)`, `Route(s)`, `Complete(req)`, `Retry(req)`.
 - Invariants:
-  - `NeverRouteToDown`: a request is only dispatched to a backend whose `view` is UP.
+  - `NeverRouteToDown`: a request is only dispatched to a backend whose view is UP or SUSPECT.
   - `NeverCompleteOnDead`: no request completes successfully on a backend where `alive` is FALSE (it fails and is retried instead).
   - `AffinityHolds`: if a session's assigned backend stays UP in `view`, the session keeps routing to it.
 - Liveness (with fairness): if a backend crashes, `view` eventually marks it DOWN.

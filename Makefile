@@ -1,5 +1,6 @@
 # Dev tools are pinned here and run via `go run pkg@version`; they are never in go.mod.
 STATICCHECK_VERSION ?= v0.7.0
+VEGETA_VERSION ?= v12.12.0
 
 .PHONY: build test bench lint up down tla failover-test tf-plan
 
@@ -29,8 +30,9 @@ down:
 tla:
 	@echo "make tla: not implemented until M7" >&2; exit 1
 
+# RETRY=off make failover-test runs the negative control (retry disabled).
 failover-test:
-	@echo "make failover-test: not implemented until M4" >&2; exit 1
+	VEGETA_VERSION=$(VEGETA_VERSION) bench/failover.sh
 
 tf-plan:
 	@echo "make tf-plan: not implemented until M9" >&2; exit 1

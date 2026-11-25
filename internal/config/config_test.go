@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +59,20 @@ backends:
 		{"vnodes too big", "routing: {vnodes: 10001}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "routing.vnodes"},
 		{"unknown routing field", "routing: {replicas: 3}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "replicas"},
 		{"unknown session field", "session: {ttl: 3}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "ttl"},
+		{"health full", "health: {interval: 1s, timeout: 200ms, jitter: 0, path: /hz}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"health zero interval", "health: {interval: 0s}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.interval"},
+		{"health timeout equals interval", "health: {interval: 300ms, timeout: 300ms}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.timeout"},
+		{"health zero timeout", "health: {timeout: 0s}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.timeout"},
+		{"health negative jitter", "health: {jitter: -0.1}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.jitter"},
+		{"health jitter one", "health: {jitter: 1}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.jitter"},
+		{"health path no slash", "health: {path: healthz}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.path"},
+		{"unknown health field", "health: {rise: 3}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "rise"},
+		{"retry disabled", "retry: {enabled: false}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"retry custom methods", "retry: {methods: [GET, POST]}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"retry empty methods", "retry: {methods: []}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "retry.methods must be non-empty"},
+		{"retry disabled empty methods", "retry: {enabled: false, methods: []}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"retry lower-case method", "retry: {methods: [get]}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "retry.methods[0]"},
+		{"retry empty method", "retry: {methods: ['']}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "retry.methods[0]"},
 		{"addr port not numeric", "backends:\n  - {id: a, addr: 'h:http'}\n", "port must be"},
 	}
 	for _, tt := range tests {
@@ -101,6 +116,12 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 		{"selector default", cfg.Routing.Selector, "hashring"},
 		{"vnodes default", cfg.Routing.VNodes, 150},
 		{"set_cookie default", cfg.Session.SetCookie, true},
+		{"health interval default", cfg.Health.Interval, 500 * time.Millisecond},
+		{"health timeout default", cfg.Health.Timeout, 300 * time.Millisecond},
+		{"health jitter default", cfg.Health.Jitter, 0.1},
+		{"health path default", cfg.Health.Path, "/healthz"},
+		{"retry enabled default", cfg.Retry.Enabled, true},
+		{"retry methods default", strings.Join(cfg.Retry.Methods, ","), "GET,HEAD,PUT,DELETE,OPTIONS"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -108,6 +129,16 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 				t.Errorf("got %v, want %v", tt.got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParseRetryMethodsReplacesDefault(t *testing.T) {
+	cfg, err := Parse([]byte("retry: {methods: [GET]}\nbackends:\n  - {id: a, addr: 'h:1'}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cfg.Retry.Methods, ","); got != "GET" {
+		t.Errorf("methods = %q, want GET (YAML must replace, not merge, the default)", got)
 	}
 }
 
@@ -144,5 +175,26 @@ func TestLoad(t *testing.T) {
 				t.Errorf("err = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// TestRetryOffControlMatchesCompose: the failover negative control config must
+// differ from the compose config only in retry.enabled, or the control would
+// measure something else.
+func TestRetryOffControlMatchesCompose(t *testing.T) {
+	normal, err := Load(filepath.Join("..", "..", "deploy", "docker", "lb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	off, err := Load(filepath.Join("..", "..", "deploy", "docker", "lb.retry-off.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !normal.Retry.Enabled || off.Retry.Enabled {
+		t.Fatalf("retry.enabled: lb.yaml=%v lb.retry-off.yaml=%v, want true/false", normal.Retry.Enabled, off.Retry.Enabled)
+	}
+	off.Retry.Enabled = true
+	if !reflect.DeepEqual(normal, off) {
+		t.Errorf("lb.retry-off.yaml differs from lb.yaml beyond retry.enabled:\n%+v\n%+v", normal, off)
 	}
 }

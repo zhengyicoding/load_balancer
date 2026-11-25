@@ -44,11 +44,11 @@ func TestIntegrationRoundRobinHitsAllBackends(t *testing.T) {
 
 	tr := proxy.NewTransport(cfg.Proxy)
 	t.Cleanup(tr.CloseIdleConnections)
-	snap, err := proxy.NewSnapshot(cfg.Backends, tr, cfg.Debug, cfg.Routing.VNodes)
+	snap, err := proxy.NewSnapshot(cfg.Backends, tr, proxy.Options{Debug: cfg.Debug, VNodes: cfg.Routing.VNodes})
 	if err != nil {
 		t.Fatal(err)
 	}
-	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session))
+	lb := httptest.NewServer(proxy.NewHandler(pool.New(snap), &proxy.RoundRobin{}, cfg.Session, cfg.Retry))
 	t.Cleanup(lb.Close)
 
 	hits := map[string]int{}

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -48,6 +49,22 @@ type Session struct {
 	SetCookie bool `yaml:"set_cookie"`
 }
 
+// Health configures active /healthz probes. The state-machine thresholds
+// (2 failed probes → DOWN, 3 good probes → UP, 3 passive failures in 5 s →
+// DOWN) are fixed by SPEC.md §4.3 and live in package health.
+type Health struct {
+	Interval time.Duration `yaml:"interval"` // base time between probes of one backend
+	Timeout  time.Duration `yaml:"timeout"`  // per-probe timeout, < Interval
+	Jitter   float64       `yaml:"jitter"`   // each wait is Interval × (1 ± Jitter), 0 ≤ Jitter < 1
+	Path     string        `yaml:"path"`     // probe path, starts with /
+}
+
+// Retry controls the single retry on dial-phase errors.
+type Retry struct {
+	Enabled bool     `yaml:"enabled"`
+	Methods []string `yaml:"methods"` // methods that may be retried; upper case
+}
+
 // Config is the top-level LB configuration.
 type Config struct {
 	Listen        string    `yaml:"listen"`
@@ -56,6 +73,8 @@ type Config struct {
 	Proxy         Proxy     `yaml:"proxy"`
 	Routing       Routing   `yaml:"routing"`
 	Session       Session   `yaml:"session"`
+	Health        Health    `yaml:"health"`
+	Retry         Retry     `yaml:"retry"`
 	Backends      []Backend `yaml:"backends"`
 }
 
@@ -81,6 +100,16 @@ func Default() Config {
 		},
 		Routing: Routing{Selector: SelectorHashRing, VNodes: DefaultVNodes},
 		Session: Session{SetCookie: true},
+		Health: Health{
+			Interval: 500 * time.Millisecond,
+			Timeout:  300 * time.Millisecond,
+			Jitter:   0.1,
+			Path:     "/healthz",
+		},
+		Retry: Retry{
+			Enabled: true,
+			Methods: []string{"GET", "HEAD", "PUT", "DELETE", "OPTIONS"},
+		},
 	}
 }
 
@@ -141,6 +170,27 @@ func (c *Config) Validate() error {
 		add("routing.vnodes must be 1-%d, got %d", maxVNodes, c.Routing.VNodes)
 	}
 
+	if c.Health.Interval <= 0 {
+		add("health.interval must be > 0")
+	}
+	if c.Health.Timeout <= 0 || c.Health.Timeout >= c.Health.Interval {
+		add("health.timeout must be > 0 and < health.interval")
+	}
+	if c.Health.Jitter < 0 || c.Health.Jitter >= 1 {
+		add("health.jitter must be in [0, 1), got %v", c.Health.Jitter)
+	}
+	if !strings.HasPrefix(c.Health.Path, "/") {
+		add("health.path %q must start with /", c.Health.Path)
+	}
+	if c.Retry.Enabled && len(c.Retry.Methods) == 0 {
+		add("retry.methods must be non-empty when retry.enabled")
+	}
+	for i, m := range c.Retry.Methods {
+		if !validMethod(m) {
+			add("retry.methods[%d] %q: must be an upper-case HTTP method token", i, m)
+		}
+	}
+
 	if len(c.Backends) == 0 {
 		add("backends: at least one backend is required")
 	}
@@ -162,6 +212,18 @@ func (c *Config) Validate() error {
 		addrs[b.Addr] = struct{}{}
 	}
 	return errors.Join(errs...)
+}
+
+func validMethod(m string) bool {
+	if m == "" {
+		return false
+	}
+	for i := 0; i < len(m); i++ {
+		if m[i] < 'A' || m[i] > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 func validateAddr(addr string) error {
