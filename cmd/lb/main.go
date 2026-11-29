@@ -6,8 +6,8 @@ import (
 	"flag"
 	"log"
 	"net"
-	"net/http"
 	"os/signal"
+	"runtime"
 	"syscall"
 
 	"github.com/zhengyicoding/load_balancer/internal/config"
@@ -93,11 +93,7 @@ func main() {
 	ddone := make(chan struct{})
 	go func() { runDiscovery(ctx); close(ddone) }()
 
-	// Metrics and the health status endpoint share the metrics listener, which
-	// compose publishes on 127.0.0.1 only.
-	mmux := http.NewServeMux()
-	mmux.Handle("/metrics", metrics.Handler(reg))
-	mmux.Handle("/debug/backends", health.StatusHandler(p))
+	mmux := newMetricsMux(reg, p, cfg.PProf)
 
 	// Metrics run on their own listener and mux, off the request path. If either
 	// server fails, cancel the other so the process exits instead of half-running.
@@ -108,9 +104,12 @@ func main() {
 		merr <- err
 	}()
 
-	log.Printf("lb listening on %s (metrics on %s) with %d backends (selector=%s vnodes=%d debug=%v probe=%s/%s retry=%v discovery=%s/%s)",
+	// gomaxprocs is logged so load tests can check it matches the container's
+	// cpuset (the runtime derives it from the CPU affinity mask).
+	log.Printf("lb listening on %s (metrics on %s) with %d backends (selector=%s vnodes=%d debug=%v probe=%s/%s retry=%v discovery=%s/%s pprof=%v gomaxprocs=%d)",
 		ln.Addr(), mln.Addr(), len(cfg.Backends), cfg.Routing.Selector, cfg.Routing.VNodes, cfg.Debug,
-		cfg.Health.Interval, cfg.Health.Timeout, cfg.Retry.Enabled, cfg.Discovery.Provider, cfg.Discovery.Interval)
+		cfg.Health.Interval, cfg.Health.Timeout, cfg.Retry.Enabled, cfg.Discovery.Provider, cfg.Discovery.Interval,
+		cfg.PProf, runtime.GOMAXPROCS(0))
 	err = proxy.Serve(ctx, ln, handler, cfg.Proxy.ShutdownTimeout)
 	cancel()
 	if me := <-merr; err == nil {

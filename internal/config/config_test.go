@@ -32,6 +32,8 @@ backends:
 		{"dotted dns hostname addr", "backends:\n  - {id: a, addr: 'backend-1.internal:9000'}\n", ""},
 		{"metrics_listen override", "metrics_listen: '127.0.0.1:9200'\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
 		{"bad metrics_listen", "metrics_listen: nope\nbackends:\n  - {id: a, addr: 'h:1'}\n", "metrics_listen"},
+		{"pprof on", "pprof: true\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"pprof not bool", "pprof: maybe\nbackends:\n  - {id: a, addr: 'h:1'}\n", "decode config"},
 		{"metrics_listen equals listen", "listen: ':8080'\nmetrics_listen: ':8080'\nbackends:\n  - {id: a, addr: 'h:1'}\n", "must differ"},
 		{"empty file", "", "at least one backend"},
 		{"no backends", "listen: ':8080'\n", "at least one backend"},
@@ -125,6 +127,7 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 		{"listen default", cfg.Listen, ":8080"},
 		{"metrics_listen default", cfg.MetricsListen, ":9100"},
 		{"debug default", cfg.Debug, false},
+		{"pprof default", cfg.PProf, false},
 		{"dial default", cfg.Proxy.DialTimeout, 500 * time.Millisecond},
 		{"header default", cfg.Proxy.ResponseHeaderTimeout, 5 * time.Second},
 		{"idle default", cfg.Proxy.MaxIdleConnsPerHost, 100},
@@ -186,6 +189,7 @@ func TestRestartFields(t *testing.T) {
 		{"health and retry", "health: {interval: 1s}\nretry: {enabled: false}\n" + base, "health,retry"},
 		{"discovery interval", "discovery: {interval: 1s}\n" + base, "discovery"},
 		{"debug", "debug: true\n" + base, "debug"},
+		{"pprof", "pprof: true\n" + base, "pprof"},
 	}
 	old, err := Parse([]byte(base))
 	if err != nil {

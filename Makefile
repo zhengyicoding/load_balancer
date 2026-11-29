@@ -2,7 +2,7 @@
 STATICCHECK_VERSION ?= v0.7.0
 VEGETA_VERSION ?= v12.12.0
 
-.PHONY: build test bench lint up down tla tla-full failover-test metrics-test discovery-test tf-plan
+.PHONY: build test bench lint up down tla tla-full failover-test metrics-test discovery-test load-test tf-plan
 
 build:
 	go build -o bin/ ./cmd/...
@@ -48,6 +48,11 @@ metrics-test:
 # M6 acceptance: static hot-reload (add, remove, invalid write) under load.
 discovery-test:
 	VEGETA_VERSION=$(VEGETA_VERSION) bench/discovery.sh
+
+# M8 acceptance: 1k/5k/10k rps x 3 reps against the LB and the no-LB baselines,
+# vegeta in a container on the compose network, containers pinned to VM vCPUs.
+load-test:
+	VEGETA_VERSION=$(VEGETA_VERSION) bench/load.sh
 
 tf-plan:
 	@echo "make tf-plan: not implemented until M9" >&2; exit 1

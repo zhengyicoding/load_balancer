@@ -1,0 +1,39 @@
+# Load-test override (bench/load.sh, M8). Used only as a second -f file on top
+# of docker-compose.yml. `make up` and the other tests never load it, and a later
+# `make up` recreates the containers without these pins.
+#
+# Pins each role to its own Docker VM vCPUs, so a saturated container shows as
+# CPU at ~100% x its cpuset size. These are VM vCPUs: macOS still schedules them
+# across the host's physical P- and E-cores.
+#
+# Default layout (needs 10 VM CPUs):
+#   vegeta 0-2 | lb 3-5 | backend1..6 6-8 (shared) | prometheus 9
+x-backend-pin: &backend-pin
+  cpuset: "${BACKEND_CPUSET:-6-8}"
+
+services:
+  lb:
+    cpuset: "${LB_CPUSET:-3-5}"
+  backend1: *backend-pin
+  backend2: *backend-pin
+  backend3: *backend-pin
+  backend4: *backend-pin
+  backend5: *backend-pin
+  backend6: *backend-pin
+  prometheus:
+    cpuset: "${PROM_CPUSET:-9}"
+
+  # Started only with `docker compose run` (profile "load"), never by `up`.
+  vegeta:
+    profiles: [load]
+    build:
+      context: ../../bench/vegeta
+      args:
+        VEGETA_VERSION: "${VEGETA_VERSION:-v12.12.0}"
+    image: lb-vegeta:${VEGETA_VERSION:-v12.12.0}
+    cpuset: "${VEGETA_CPUSET:-0-2}"
+    working_dir: /out
+    volumes:
+      - ../../bench/out:/out
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}

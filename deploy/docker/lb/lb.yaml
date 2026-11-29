@@ -2,6 +2,7 @@
 listen: ":8080"
 metrics_listen: ":9100"
 debug: false
+pprof: true # /debug/pprof/ on the metrics listener (host 127.0.0.1:9100 only); M8 profiling
 proxy:
   dial_timeout: 500ms
   response_header_timeout: 5s

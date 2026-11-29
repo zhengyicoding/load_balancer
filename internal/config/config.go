@@ -98,16 +98,20 @@ type Discovery struct {
 
 // Config is the top-level LB configuration.
 type Config struct {
-	Listen        string    `yaml:"listen"`
-	MetricsListen string    `yaml:"metrics_listen"` // Prometheus /metrics listener
-	Debug         bool      `yaml:"debug"`          // enables the X-Backend-ID response header
-	Proxy         Proxy     `yaml:"proxy"`
-	Routing       Routing   `yaml:"routing"`
-	Session       Session   `yaml:"session"`
-	Health        Health    `yaml:"health"`
-	Retry         Retry     `yaml:"retry"`
-	Discovery     Discovery `yaml:"discovery"`
-	Backends      []Backend `yaml:"backends"`
+	Listen        string `yaml:"listen"`
+	MetricsListen string `yaml:"metrics_listen"` // Prometheus /metrics listener
+	Debug         bool   `yaml:"debug"`          // enables the X-Backend-ID response header
+	// PProf mounts net/http/pprof under /debug/pprof/ on the metrics listener
+	// (never the proxy listener). Off by default: a CPU profile costs CPU while
+	// it runs, and the endpoints expose internals.
+	PProf     bool      `yaml:"pprof"`
+	Proxy     Proxy     `yaml:"proxy"`
+	Routing   Routing   `yaml:"routing"`
+	Session   Session   `yaml:"session"`
+	Health    Health    `yaml:"health"`
+	Retry     Retry     `yaml:"retry"`
+	Discovery Discovery `yaml:"discovery"`
+	Backends  []Backend `yaml:"backends"`
 }
 
 // Minimum idle connections per host required by SPEC.md §4.1.

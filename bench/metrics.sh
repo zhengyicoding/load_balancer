@@ -41,6 +41,11 @@ if [ "$STEADY_TO" -ge "$KILL_AT" ] || [ "$RESTART_AT" -ge "$DURATION" ]; then
 	echo "need STEADY_TO < KILL_AT and RESTART_AT < DURATION" >&2
 	exit 2
 fi
+if [ $((STEADY_TO - STEADY_FROM)) -lt 10 ]; then
+	# increase() needs ≥ 2 samples in the window; Prometheus scrapes every 5 s.
+	echo "need STEADY_TO - STEADY_FROM ≥ 10 s (two scrape intervals)" >&2
+	exit 2
+fi
 
 OUT=bench/out/metrics-$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$OUT"
@@ -70,6 +75,29 @@ wait_all_up() {
 }
 wait_all_up
 
+# Don't start load until Prometheus has scraped this LB process at least once.
+# Otherwise the first sample lands mid-load (M5: 9.32 s in) and the windows
+# below silently start later than they say.
+wait_prom_scrape() {
+	local after=$1 deadline=$((SECONDS + 30)) ts
+	while :; do
+		ts=$(curl -fsS -G "$PROM_URL/api/v1/query" --data-urlencode 'query=timestamp(lb_routing_decision_seconds_count)' 2>/dev/null |
+			sed -n 's/.*"value":\[[0-9.]*,"\([0-9.]*\)"\].*/\1/p' || true)
+		if [ -n "$ts" ] && awk -v t="$ts" -v a="$after" 'BEGIN { exit !(t > a) }'; then
+			echo "$ts"
+			return 0
+		fi
+		if [ "$SECONDS" -ge "$deadline" ]; then
+			echo "timed out waiting for Prometheus to scrape the LB" >&2
+			return 1
+		fi
+		sleep 0.5
+	done
+}
+lb_started=$(date -u -j -f '%Y-%m-%dT%H:%M:%S' "$(docker inspect -f '{{.State.StartedAt}}' "$("${COMPOSE[@]}" ps -q lb)" | cut -c1-19)" +%s)
+first_scrape=$(wait_prom_scrape "$lb_started")
+echo "==> Prometheus has scraped the LB (sample at $first_scrape, LB started at $lb_started)"
+
 : >"$OUT/targets.txt"
 for ((k = 0; k < KEYS; k++)); do
 	printf 'GET %s/\nX-Session-Id: s%03d\n\n' "$LB_URL" "$k" >>"$OUT/targets.txt"
@@ -83,6 +111,7 @@ done
 	echo "docker=$(docker --version)"
 	echo "prometheus=$(docker inspect -f '{{.Config.Image}}' "$("${COMPOSE[@]}" ps -q prometheus)")"
 	echo "machine=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m) cpus=$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+	echo "lb_started=$lb_started prometheus_first_scrape_after_lb_start=$first_scrape"
 } | tee "$OUT/env.txt"
 
 echo "==> load: $RATE rps for ${DURATION}s"
