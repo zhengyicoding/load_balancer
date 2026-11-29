@@ -2,7 +2,7 @@
 STATICCHECK_VERSION ?= v0.7.0
 VEGETA_VERSION ?= v12.12.0
 
-.PHONY: build test bench lint up down tla failover-test metrics-test discovery-test tf-plan
+.PHONY: build test bench lint up down tla tla-full failover-test metrics-test discovery-test tf-plan
 
 build:
 	go build -o bin/ ./cmd/...
@@ -27,8 +27,15 @@ up:
 down:
 	$(COMPOSE) down --remove-orphans
 
+# M7: TLC on tla/LoadBalancer.tla (correct, retry-off, mutations, witnesses).
+# Downloads a pinned, checksum-verified tla2tools.jar to bin/; needs Java 11+.
 tla:
-	@echo "make tla: not implemented until M7" >&2; exit 1
+	tla/tlc.sh
+
+# Slow: also checks that retry-off and each safety mutation violate nothing
+# but their target (four more full 3 x 3 safety searches).
+tla-full:
+	TLA_FULL=1 tla/tlc.sh
 
 # RETRY=off make failover-test runs the negative control (retry disabled).
 failover-test:

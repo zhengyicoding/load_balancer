@@ -167,7 +167,7 @@ Static hot-reload and EC2 tag provider (EC2 tested with a mocked client interfac
 
 ### M7 — TLA+ verification
 Model in `tla/LoadBalancer.tla`:
-- Constants: `Backends`, `Sessions` (TLC model: 3 backends, 3 sessions).
+- Constants: `Backends`, `Sessions` (TLC models: safety properties, mutations and witnesses on 3 backends × 3 sessions; liveness on 3 backends × 1 session).
 - Variables: `alive` (ground truth), `view` (LB's health belief, using the §4.3 states), `assignment` (session → backend), `inflight`.
 - Actions: `Crash(b)`, `Recover(b)`, `Probe(b)` (updates `view` from `alive`), `PassiveFail(b)`, `Route(s)`, `Complete(req)`, `Retry(req)`.
 - Invariants:
@@ -175,9 +175,11 @@ Model in `tla/LoadBalancer.tla`:
   - `NeverCompleteOnDead`: no request completes successfully on a backend where `alive` is FALSE (it fails and is retried instead).
   - `AffinityHolds`: if a session's assigned backend stays UP in `view`, the session keeps routing to it.
 - Liveness (with fairness): if a backend crashes, `view` eventually marks it DOWN.
+- Liveness is checked on 3 backends × 1 session (`LoadBalancerLiveness.cfg`), because on 3 × 3 it did not finish in reasonable time. That is sound: requests never write health state, so the behaviours projected onto the health variables (all that `CrashDetected` mentions) are the same for any number of sessions; and requests don't interact, so a request's progress doesn't depend on its session. ARCHITECTURE.md "TLA+ model (M7)" has the full argument.
+- Liveness mutation: the spec without weak fairness on `Probe` must make TLC report `CrashDetected` violated, so the liveness property is shown to check something.
 - Note in ARCHITECTURE.md: the LB cannot know about a crash instantly, so "never routes to a failed server" is proven as the two invariants above (never dispatch to a DOWN backend; never *succeed* on a dead one). The resume wording should match this.
 - `make tla` runs TLC via `tla2tools.jar` (download in a script, don't commit the jar).
-**Accept:** TLC reports no violations; also add a deliberately broken variant (`LoadBalancerBuggy.cfg`, retry disabled) that TLC catches — proves the invariants actually check something.
+**Accept:** TLC reports no violations; also add a deliberately broken variant (`LoadBalancerBuggy.cfg`, retry disabled) that TLC catches — proves the invariants actually check something. `make tla` reports the wall time of every run and the total.
 
 ### M8 — Load testing
 `bench/load.sh` using `vegeta` against compose: 1k, 5k, 10k rps for 60 s each.

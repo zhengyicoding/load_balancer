@@ -1,6 +1,6 @@
 # Architecture
 
-The full write-up (request flow, health state machine, AWS topology, TLA+ framing) comes in M10.
+The full write-up (request flow, health state machine, AWS topology) comes in M10. The TLA+ framing is in "TLA+ model (M7)" below.
 
 ## Consistent hashing and session affinity (M3)
 
@@ -207,3 +207,55 @@ flowchart LR
 - The invalid write and the restore: `/debug/backends` unchanged for the hold period, and `lb_discovery_errors_total{reason="parse"}` increased.
 
 Measured numbers live only in `docs/RESULTS.md`.
+
+## TLA+ model (M7)
+
+`tla/LoadBalancer.tla` models the routing, health and retry logic. `tla/MCLoadBalancer.tla` sets up the TLC models: safety, mutations and witnesses run on **3 backends × 3 sessions**, and liveness on **3 backends × 1 session** (see "Why liveness runs on one session" below). `make tla` (`tla/tlc.sh`) downloads a pinned, SHA-256-checked `tla2tools.jar` to `bin/` (gitignored, never committed) and runs every check below. Any unexpected outcome fails the target.
+
+**What "never routes to a failed server" means.** The LB cannot know about a crash instantly. Between a `docker kill` and the second failed probe, the backend is dead but its view is UP or SUSPECT, and requests are still dispatched to it. (Witness `W1_DeadButSuspectState` shows TLC reaching that state.) So the claim is proven as two invariants, and docs and resume text must use this framing:
+- **`NeverRouteToDown`**: a request is only dispatched (by `Select` or `Retry`) to a backend whose view is UP or SUSPECT, from the snapshot it read.
+- **`NeverCompleteOnDead`**: no request completes successfully on a dead backend, or on a connection a crash severed, even if the backend has restarted since. It fails instead, and a dial failure is retried.
+
+**Actions and the Go code they model.**
+
+| Action | Go |
+|---|---|
+| `Crash(b)` / `Recover(b)` | `docker kill` / restart. A crash severs every request already sent to `b` (phase `broken`). |
+| `ProbeSample(b)` | `probeLoop` got a 2xx. The result is delivered later and may be stale (`W2_StaleProbeOK`). At most one outstanding per backend (one prober, unbuffered channel). |
+| `Probe(b)` | `Checker.handleProbe` → `health.Step(ProbeOK \| ProbeFail)` → `publish` (`Snapshot.WithHealth`). A failed probe can arrive at any time, also from a live backend (timeout, non-2xx). |
+| `PassiveFail(b)` | `Checker.ReportFailure` → `Step(PassiveFail)`. Enabled at any time for any backend: late, dropped and 5xx-from-live reports are all covered. |
+| `Expire(b)` | The oldest passive failure ages out of the 5 s window. |
+| `Route(s, i)` | `Handler.ServeHTTP`: `pool.Load` + `HashRing.Select`. `rt` = method in `retry.methods` and `ContentLength == 0`. |
+| `Dial(i)` | Transport dial. Dead backend → `isDialError`; `ErrorHandler` sets `aw.retry` if the attempt is retryable, else 502. |
+| `Retry(i)` | The `aw.retry` branch: reload the snapshot, `HashRing.Retry` (next routable owner, skipping the failed one). The second attempt is never retryable. |
+| `Complete(i)` | `ModifyResponse` (200), or `ErrorHandler` for an error on an established connection: 502, never retried. |
+
+`health.Step` is transcribed row by row (`StepProbeOK`, `StepProbeFail`, `StepPassive`) with the thresholds from `internal/health/state.go` (2 failed probes, 3 good probes, 3 passive failures). `Routable == {"UP", "SUSPECT"}` is `pool.State.Routable`. Initial view is UP (static backends, even if dead) or RECOVERING (added by discovery).
+
+**Abstractions.**
+- **The ring is a fixed preference order per session** (`Pref[s]`: the owners `walk` visits clockwise from the key). s1 and s2 share an owner but fail over to different backends, as keys on different vnodes of one owner do. Ring construction and hashing are tested in Go (`internal/hashring`), not here.
+- **`assignment` is the operator `Target(s)`**, not a variable. The Go selector keeps no per-session state: a session's backend is a pure function of the health snapshot. A variable would model state the LB doesn't have.
+- **No time.** Probes, passive reports and window expiry can happen in any order. That over-approximates every timing the real system can produce.
+- **One request slot** (`MaxInflight = 1`) in the checked model. Requests don't interact with each other except through passive reports, and `PassiveFail` is already enabled for any backend at any time, so a second slot adds no new health behaviour, only states.
+- Membership changes (M6) are not modelled. They go through the same single writer and start backends RECOVERING, which `Init` covers.
+
+**Properties.** All safety properties are action properties (`[][A]_vars`): they look at one step, so the model needs no history variable.
+- `NeverRouteToDown`, `NeverCompleteOnDead` (above).
+- `AffinityHolds`: (1) a first attempt goes to `Target(s)`; (2) a session's assignment changes only if its assigned backend became unroutable, or a backend earlier in `Pref[s]` became routable again (failback to the ring owner). In particular, if the assigned backend stays UP, the session keeps routing to it.
+- `RetryCoversDialFailure`: a retryable request whose first attempt failed to dial reaches the client as an error only if no other backend was routable in the view the retry read. This is what retry buys, and what `LoadBalancerBuggy.cfg` breaks.
+- Liveness, under weak fairness for the probers and the request phases (ticker loops with timeouts; `dial_timeout` / `response_header_timeout`), none for the environment: `CrashDetected` (a crashed backend is eventually DOWN, unless it comes back first) and `RequestsAnswered`.
+
+**Why liveness runs on one session.** Liveness on the full 3 × 3 model did not finish: TLC's first periodic liveness check of the 30.8M-node behaviour graph (states × property tableau) ran for over 40 minutes without a result, and that check repeats during the search. Liveness therefore runs on `LoadBalancerLiveness.cfg` (3 backends, 1 session, `-lncheck final`, which checks once on the complete graph). That is sound for both properties, for two reasons:
+1. **Requests never write health state.** `Route`, `Dial`, `Retry` and `Complete` leave `alive`, `view`, `cnt` and `probeOK` unchanged, and the health actions' enabledness and effects don't read `inflight`. `PassiveFail` is already enabled for every backend at all times, whether or not a request failed. So every model, with any number of sessions (even zero), has the same set of behaviours projected onto the health variables. The fairness conditions on `ProbeSample` and `Probe` also mention only health variables. `CrashDetected` only talks about `alive` and `view`, so it holds with 3 sessions iff it holds with 1.
+2. **Requests don't interact.** A request's next step is always enabled whatever its session or the health state (`Dial` in phase `dial`, `Retry` in `retry`, `Complete` in `sent`/`broken`), and each request reaches an answer in at most four of its own steps (dial, retry, dial, complete). The session only decides *which* backend is targeted, never *whether* the request can move. With weak fairness on those three actions, `RequestsAnswered` holds for every session, so one session covers them all. (With `MaxInflight = 1` there is no second request in either model; the "One request slot" abstraction above explains why a second slot adds no behaviour.)
+The session count matters only for `AffinityHolds`, `RetryCoversDialFailure` and the failover/failback witnesses, which all run on 3 × 3.
+
+**Proving the checks check something.** `make tla` runs four groups. Every mutation and witness cfg checks only its target property, so TLC stops at the first counterexample:
+1. `LoadBalancer.cfg` (3 × 3): every safety property holds. `LoadBalancerLiveness.cfg` (3 × 1): both liveness properties hold.
+2. `LoadBalancerBuggy.cfg` (retry disabled, 3 × 3): TLC must report `RetryCoversDialFailure` violated, and the script checks the counterexample ends with a first-attempt, retryable dial error answered 502.
+3. Mutations. Safety (`Bug` constant, 3 × 3): `anytarget` (route to any routable backend), `routedown` (selection treats DOWN as routable), `brokenok` (200 on a severed connection). Each must make TLC report its target property violated (`AffinityHolds`, `NeverRouteToDown`, `NeverCompleteOnDead`). Liveness (3 × 1): `SpecNoProbeFairness` drops weak fairness on `Probe`, so a prober may stop delivering results, and TLC must report `CrashDetected` violated. This shows the liveness properties have teeth too. TLC doesn't name the liveness property it found violated, so that run checks `CrashDetected` alone.
+4. Witnesses (3 × 3) `W1`–`W12`: each says an interesting situation never happens (dead but SUSPECT, stale probe, retry succeeded, crash mid-flight, straggler, failover, failback, no backend at all, second dial error, ...), and TLC must find a trace for each. This shows the model reaches the corners the invariants are about.
+
+`make tla-full` (slow) additionally checks that retry-off and each safety mutation violate *nothing but* their target: four more full 3 × 3 safety searches with the other three safety properties, each of which must report no error.
+
+`make tla` prints each run's wall time and the total. State counts and run times live only in `docs/RESULTS.md`.

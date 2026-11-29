@@ -32,6 +32,12 @@ This is a Go (1.22+) HTTP layer-7 load balancer built milestone by milestone (M0
   - Deps: `aws-sdk-go-v2` v1.48.0, `/config` v1.33.21, `/service/ec2` v1.350.0 + their `aws-sdk-go-v2/*` internals + `github.com/aws/smithy-go`. All AWS-owned (approved). Ask before any third-party module.
   - "Added to the ring within 3 s" refers to (a), write → listed in `/debug/backends`. (b), write → first request served, includes 3 probes and is reported separately. `bench/discovery.sh` randomizes the write phase (0–2 s) against the 2 s poll. Without that, runs only sample 1–2 points of the cycle.
   - Moved keys are identical every run (same 1000 keys, same ring). Report one value per run, not a pooled percentage over runs.
+- M7 implemented, **not yet committed**: `tla/LoadBalancer.tla` + `MCLoadBalancer.tla`, `LoadBalancer.cfg` (safety, 3 backends × 3 sessions), `LoadBalancerLiveness.cfg` (liveness, 3 × 1, `-lncheck final`), `LoadBalancerBuggy.cfg` (retry off, checks only `RetryCoversDialFailure`), `tla/tlc.sh`, `make tla` / `make tla-full`. ARCHITECTURE.md "TLA+ model (M7)" has the action → Go table, abstractions and the soundness argument for the liveness split. A validation run on the dirty tree passed in 24m49s (safety 3m01s, liveness 21m24s, everything else ≤ 4 s each). **Those numbers are not recorded: after the user commits M7, rerun `make tla` on the clean tree and record that run in RESULTS.md** (command, commit, machine, date, per-run times).
+- **M7 decisions (user-approved):**
+  - Liveness runs on 3 backends × 1 session. On 3 × 3, TLC's first periodic liveness check (30.8M-node graph) ran for over 40 minutes without finishing. Sound because requests never write health state and don't interact (argument in ARCHITECTURE.md and SPEC.md M7).
+  - Each mutation/witness cfg checks only its target property and must report it violated (TLC stops at the first counterexample). The "violates nothing else" runs (retry-off + 3 safety mutations, each a full 3 × 3 search) are only in `make tla-full` (`TLA_FULL=1`), documented as slow.
+  - Liveness mutation: `SpecNoProbeFairness` (no WF on `Probe`) must violate `CrashDetected`. TLC doesn't name violated liveness properties, so that run checks `CrashDetected` alone.
+  - `assignment` is the operator `Target(s)`, not a variable: the Go selector keeps no per-session state.
 - **Minimum Go version is 1.25.0** (`go.mod` was 1.22). `client_golang` v1.24.0 requires it; v1.25.0 needs Go 1.26 and was not used because local and CI are on 1.25.x. Don't bump `client_golang` past v1.24.x until CI's Go is raised.
 
 ## Open items
@@ -47,7 +53,8 @@ These are the planned `Makefile` targets from SPEC.md. Check that a target exist
 - `make build`, `make test`, `make bench`
 - `make lint`: `go vet` + `staticcheck`
 - `make up` / `make down`: Docker Compose env (LB + 5 backends + Prometheus)
-- `make tla`: runs TLC via a downloaded `tla2tools.jar` (never commit the jar)
+- `make tla`: `tla/tlc.sh`. Runs TLC via a downloaded, SHA-256-pinned `tla2tools.jar` in `bin/` (never commit the jar; needs Java 11+). Correct safety (3 × 3), correct liveness (3 × 1), retry-off, 4 mutations, 12 witnesses. Prints each run's wall time and the total (≈ 25 min, most of it liveness). Logs in `tla/states/log/` (gitignored).
+- `make tla-full`: `make tla` plus the slow "violates nothing else" runs for retry-off and the 3 safety mutations.
 - `make failover-test`: `bench/failover.sh`. `RETRY=off make failover-test` is the negative control (`deploy/docker/lb/lb.retry-off.yaml` via `LB_CONFIG`; must report failures). Both modes report detection time (kill → `/debug/backends` shows DOWN, 10 ms polls). Needs Docker; vegeta pinned via `VEGETA_VERSION`, installed to a temp dir, never in go.mod; raw output in `bench/out/` (gitignored).
 - `make metrics-test`: `bench/metrics.sh` (M5 acceptance). 1000 rps × 60 s, kills/restarts backend3 at 25/40 s, saves raw Prometheus responses + `/metrics` in `bench/out/metrics-*`, and reports the p99 routing bucket for the steady window [5,24] s and the full run. Report as "p99 falls in the ≤ X bucket", never the interpolated value as exact.
 - `make discovery-test`: `bench/discovery.sh` (M6 acceptance). 10 runs × 36 s at 500 rps over 1000 keys against compose on a scratch copy of `deploy/docker/lb/` (`LB_CONFIG_DIR`). Each run: add `b6`, remove it, invalid write, restore. Reports (a)/(a′)/(b), removal times, failures per phase, moved keys, and invalid-write checks. Raw output in `bench/out/discovery-*`. Afterwards the LB stays on the scratch config until `make up`.
