@@ -4,7 +4,7 @@ Every number here is recorded with the exact command, commit hash, machine, and 
 
 ## Environment (M3 runs)
 
-M4 failover runs, M5 metrics runs and M6 discovery runs have their own environment blocks under [M4: failover](#m4-failover), [M5: metrics](#m5-metrics) and [M6: discovery](#m6-discovery).
+M4 failover runs, M5 metrics runs, M6 discovery runs and the M7 TLC run have their own environment blocks under [M4: failover](#m4-failover), [M5: metrics](#m5-metrics), [M6: discovery](#m6-discovery) and [M7: TLA+ model checking](#m7-tla-model-checking).
 
 | | |
 |---|---|
@@ -46,6 +46,11 @@ Environment commands: `git rev-parse HEAD`, `go version`, `sysctl -n machdep.cpu
 | Static hot-reload: failed requests during add, removal, invalid write and restore | 0 of 180000 | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
 | Static hot-reload: keys moved on add (1000 keys, same in every run) | 179 (17.90%), all to the new backend, 0 unnecessary; theory 16.67%; all 1000 back on their original backend after removal | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
 | Static hot-reload: invalid YAML write | membership and health unchanged in all 10 runs; parse-error counter +3 per 6 s hold | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
+| TLA+ safety (`NeverRouteToDown`, `NeverCompleteOnDead`, `AffinityHolds`, `RetryCoversDialFailure`), 3 backends × 3 sessions | no violation; 10311616 distinct states, depth 36, exhaustive | `make tla` | `7aa6451` | Apple M1 Pro | 2026-11-29 |
+| TLA+ liveness (`CrashDetected`, `RequestsAnswered`), 3 backends × 1 session, weak fairness | no violation; 3703744 distinct states, depth 36, exhaustive | same | `7aa6451` | Apple M1 Pro | 2026-11-29 |
+| TLA+ checks have teeth: retry off, 3 safety mutations, 1 liveness mutation | each reported its target property violated (retry off: `RetryCoversDialFailure`, by a first-attempt dial error answered 502) | same | `7aa6451` | Apple M1 Pro | 2026-11-29 |
+| TLA+ non-vacuity witnesses W1–W12 | all 12 reached (traces of 2–7 states) | same | `7aa6451` | Apple M1 Pro | 2026-11-29 |
+| `make tla` wall time, end to end | 29m39s (safety 3m41s, liveness 25m35s, every other run ≤ 4 s) | same | `7aa6451` | Apple M1 Pro | 2026-11-29 |
 
 How to read these numbers:
 
@@ -854,4 +859,110 @@ First run's discovery lines from `bench/out/discovery-20261125T232123Z/lb.log` (
 2026/11/25 23:21:49 discovery: membership changed: added=[] removed=[b6] readdressed=[] (5 backends)
 2026/11/25 23:21:55 discovery: static: keeping last good membership: /etc/lb/lb.yaml: decode config: yaml: line 28: did not find expected ',' or '}'
 2026/11/25 23:22:01 discovery: static: /etc/lb/lb.yaml is valid again
+```
+
+## M7: TLA+ model checking
+
+### Environment (M7 run)
+
+| | |
+|---|---|
+| Commit | `7aa6451e2e185d45eccb32fb37570249eba74a85` ("M7: TLA+ verification"), clean tree (`git status --porcelain` empty before the run) |
+| Machine | Apple M1 Pro, 10 CPUs, 17179869184 bytes RAM (16 GiB) |
+| OS | macOS 26.6.2 (build 25G83) |
+| Java | OpenJDK 23.0.2 (Homebrew, arm64; `os.arch = aarch64`) |
+| TLC | `tla2tools.jar` v1.7.4, "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)", SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88` (pinned in `tla/tlc.sh`) |
+| TLC settings | `-workers auto` (10 workers) for the two correct-model runs and the liveness mutation, `-workers 1` for retry-off, the safety mutations and the witnesses; 3641 MB heap (JVM default); `-lncheck final` for the liveness run only |
+| Date | 2026-11-29, run 21:44:22 → 22:14:02 UTC (TLC's own log timestamps are local time, UTC−8) |
+
+Command, from the repo root:
+
+```
+make tla    # tla/tlc.sh with defaults
+```
+
+Environment commands: `git rev-parse HEAD`, `git status --porcelain`, `sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize`, `sw_vers`, `java -version`, `java -XshowSettings:properties -version`, `date -u`. Full TLC logs were in `tla/states/log/` (gitignored); the script's output is copied below.
+
+### Results
+
+Models and properties are defined in ARCHITECTURE.md "TLA+ model (M7)". All runs are exhaustive breadth-first searches (no simulation, no state bound).
+
+| Run | Model | Expected | Result | Distinct states | Depth | Wall |
+|---|---|---|---|---|---|---|
+| `LoadBalancer.cfg`: 4 safety properties + `TypeOK` | 3 × 3 | no error | no error | 10311616 (127909984 generated) | 36 | 3m41s |
+| `LoadBalancerLiveness.cfg`: `CrashDetected`, `RequestsAnswered` + `TypeOK` | 3 × 1 | no error | no error | 3703744 (45615424 generated; 14814976 nodes in the liveness graph) | 36 | 25m35s |
+| `LoadBalancerBuggy.cfg`: retry off | 3 × 3 | `RetryCoversDialFailure` violated by a first-attempt, retryable dial error answered 502 | as expected | 842 | 3 | 0m01s |
+| `Bug=anytarget` | 3 × 3 | `AffinityHolds` violated | as expected | 73 | 2 | 0m01s |
+| `Bug=routedown` | 3 × 3 | `NeverRouteToDown` violated | as expected | 921 | 3 | 0m01s |
+| `Bug=brokenok` | 3 × 3 | `NeverCompleteOnDead` violated | as expected | 21437 | 5 | 0m01s |
+| `SpecNoProbeFairness` | 3 × 1 | `CrashDetected` violated | as expected (TLC: "Temporal properties were violated") | 84941 | n/a | 0m04s |
+| Witnesses W1–W12 | 3 × 3 | each violated (situation reachable) | all 12 as expected; traces of 2–7 states | — | — | 0m01s–0m03s each |
+| **Total `make tla`** | | | all checks passed | | | **29m39s** |
+
+The liveness run's 25m35s splits into the state search (16m47s, 13:48:04 → 14:04:51 local) and the final liveness check over 4 branches of the 14814976-node graph ("Finished checking temporal properties in 08min 46s").
+
+TLC's fingerprint-collision estimates (probability that some reachable state was not checked):
+- `LoadBalancer.cfg`: calculated (optimistic) 6.6E-5, based on the actual fingerprints 1.0E-6.
+- `LoadBalancerLiveness.cfg`: calculated (optimistic) 8.4E-6, based on the actual fingerprints 3.8E-5.
+
+How to read these numbers:
+
+- **What is proven.** On the model, for every behaviour of 3 backends and 3 sessions with one request slot: the LB only dispatches to a backend whose view is UP or SUSPECT (`NeverRouteToDown`), and no request succeeds on a dead backend or a crash-severed connection (`NeverCompleteOnDead`). "Never routes to a failed server" must be stated as these two invariants. The LB cannot detect a crash instantly; witness W1 shows TLC reaching a dead backend still viewed as SUSPECT.
+- **Scope.** The guarantees are about the model, not the Go code. The model's correspondence to the code is argued in ARCHITECTURE.md (action → Go table), not checked mechanically. The model has 3 backends, 3 sessions (1 for liveness) and `MaxInflight = 1`. Liveness on 3 × 1 is justified in ARCHITECTURE.md "Why liveness runs on one session".
+- **Mutation and witness runs stop at the first counterexample**, so their state counts measure how quickly TLC finds the bug, not the model's size. The liveness mutation runs with 10 workers and periodic liveness checking, so its state count depends on when the check fires and varies between runs. That `make tla` passes depends only on the violation being reported, not on the count.
+- **`make tla` does not check that each mutation violates *only* its target.** `make tla-full` adds those four full 3 × 3 searches; it was not run here.
+- **Wall times** are for this machine and JVM. About 86% of the total is the liveness run.
+
+### Raw output: `make tla`
+
+```
+tla/tlc.sh
+== LoadBalancer.cfg (correct model, safety; 3 backends x 3 sessions)
+   OK: no error. distinct states 10311616, depth 36, TLC 03min, wall 3m41s
+== LoadBalancerLiveness.cfg (correct model, liveness; 3 backends x 1 session)
+   OK: no error. distinct states 3703744, depth 36, TLC 25min, wall 25m35s
+== LoadBalancerBuggy.cfg (retry off)
+   OK: RetryCoversDialFailure violated by a first-attempt dial error -> 502. distinct states 842, depth 3, TLC 00s, wall 0m01s
+      before: inflight = <<[s |-> s1, b |-> b1, att |-> 1, rt |-> TRUE, ph |-> "dial"]>>
+      after:  inflight = <<None>>, rsp = "502"
+== mutations
+   OK: Bug=anytarget violates AffinityHolds (distinct states 73, depth 2, TLC 00s, wall 0m01s)
+   OK: Bug=routedown violates NeverRouteToDown (distinct states 921, depth 3, TLC 00s, wall 0m01s)
+   OK: Bug=brokenok violates NeverCompleteOnDead (distinct states 21437, depth 5, TLC 00s, wall 0m01s)
+   OK: no Probe fairness violates CrashDetected (distinct states 84941, depth n/a, TLC 03s, wall 0m04s)
+== witnesses (each must be violated)
+   OK: W1_DeadButSuspectState reachable in 2 states, wall 0m01s
+   OK: W2_StaleProbeOK reachable in 4 states, wall 0m01s
+   OK: W3_RetryDispatched reachable in 4 states, wall 0m01s
+   OK: W4_RetrySucceeded reachable in 6 states, wall 0m01s
+   OK: W5_CrashMidFlight reachable in 5 states, wall 0m01s
+   OK: W6_DialAfterDownState reachable in 4 states, wall 0m01s
+   OK: W7_PassiveDown reachable in 6 states, wall 0m02s
+   OK: W8_StragglerState reachable in 5 states, wall 0m01s
+   OK: W9_FailedOverState reachable in 2 states, wall 0m01s
+   OK: W10_Failback reachable in 7 states, wall 0m03s
+   OK: W11_NoBackendState reachable in 4 states, wall 0m01s
+   OK: W12_SecondDialError reachable in 5 states, wall 0m01s
+== wall time per run
+   correct                      3m41s
+   liveness                     25m35s
+   buggy                        0m01s
+   mut-anytarget                0m01s
+   mut-routedown                0m01s
+   mut-brokenok                 0m01s
+   mut-noprobefair              0m04s
+   W1_DeadButSuspectState       0m01s
+   W2_StaleProbeOK              0m01s
+   W3_RetryDispatched           0m01s
+   W4_RetrySucceeded            0m01s
+   W5_CrashMidFlight            0m01s
+   W6_DialAfterDownState        0m01s
+   W7_PassiveDown               0m02s
+   W8_StragglerState            0m01s
+   W9_FailedOverState           0m01s
+   W10_Failback                 0m03s
+   W11_NoBackendState           0m01s
+   W12_SecondDialError          0m01s
+   total (make tla)             29m39s
+make tla: all checks passed (logs in tla/states/log/)
 ```
