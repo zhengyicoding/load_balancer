@@ -4,7 +4,7 @@ Every number here is recorded with the exact command, commit hash, machine, and 
 
 ## Environment (M3 runs)
 
-M4 failover runs, M5 metrics runs, M6 discovery runs, the M7 TLC run and the M8 load tests have their own environment blocks under [M4: failover](#m4-failover), [M5: metrics](#m5-metrics), [M6: discovery](#m6-discovery), [M7: TLA+ model checking](#m7-tla-model-checking) and [M8: load testing](#m8-load-testing).
+M4 failover runs, M5 metrics runs, M6 discovery runs, the M7 TLC run, the M8 load tests and the M8.5 runs (TLC, 15k overload, soak) have their own environment blocks under [M4: failover](#m4-failover), [M5: metrics](#m5-metrics), [M6: discovery](#m6-discovery), [M7: TLA+ model checking](#m7-tla-model-checking), [M8: load testing](#m8-load-testing) and [M8.5: overload resilience and soak test](#m85-overload-resilience-and-soak-test).
 
 | | |
 |---|---|
@@ -57,6 +57,10 @@ Environment commands: `git rev-parse HEAD`, `go version`, `sysctl -n machdep.cpu
 | Load: routing decision p99 (exact `/metrics` diff; Prometheus agrees) | ≤ 2.5 µs bucket at 1k; ≤ 1 µs bucket at 5k and 10k (all reps) | same | `b4e9aea` | same | 2026-11-29 |
 | Load: knee (separate run) | 15k: 6.9876% errors (503, LB CPU 290.5% of 300%, healthy backends marked DOWN); 20k: 54.4341% errors | `RATES="15000 20000" REPS=1 TARGETS=lb ... make load-test` | `b4e9aea` | same | 2026-11-30 |
 | `BenchmarkHandler` gap before → M5 (re-measured; median ns/op owner-up / owner-down / retry) | +737.5 / +1030.0 / +1041.5; with `GOGC=off` +233.5 (owner-up, noisy); GC cycles +7.5%; narrowed to GC side effect + ~190 ns metric work, not proven | see M8 section | `b90524a` vs `d7d3c8e` | Apple M1 Pro | 2026-11-30 |
+| 15k overload, panic off vs on: errors, median [min, max] of 3 runs each, alternated | off **19.5374%** [11.0211, 22.8696] (almost all 503, no backend routable) → on **0.0984%** [0, 1.1269] (all 502, no 503); the on arm achieved a lower send rate (median 12823.0 vs 14712.5 rps) | `LB_CONFIG=lb.panic-off.yaml` / `lb.yaml` `RATES=15000 REPS=1 TARGETS=lb ... make load-test` | `935a9a1` | Apple M1 Pro, Docker VM 10 vCPU / 7.75 GiB | 2026-11-30 |
+| 15k overload, panic off vs on: end-to-end p99, median [min, max] | off 1050.088 [968.361, 1541.607] ms → on **3768.630 [2510.209, 4638.356] ms** (LB CPU-saturated in both arms) | same | `935a9a1` | same | 2026-11-30 |
+| 15k overload: LB container memory max (`docker stats`), median [min, max] | off 1179.6 [1179.6, 1311.7] MiB; on 1360.9 [1280.0, 1370.1] MiB (99–169 MiB at 10k in M8) | same | `935a9a1` | same | 2026-11-30 |
+| Soak, 5000 rps × 30 min (9M requests, 0 errors), run 2 | **PLATEAU at 5000 rps**: heap in use, goroutines, RSS and open fds not growing in the second half (CIs include 0); growth < 5% per 15 min not detectable; run 1 invalid (host slept) | `caffeinate -s -i make soak-test` | `935a9a1` | same | 2026-11-30 |
 
 How to read these numbers:
 
@@ -368,7 +372,7 @@ How to read these numbers:
   - the "steady" `[19s]` window ending at t=24 s contains samples at 9.32, 14.32 and 19.32 s. It measures [9.3 s, 19.3 s] (all backends UP, before the kill), extrapolated by Prometheus to 18998 observations;
   - the "full" `[60s]` window contains samples from 9.32 to 59.32 s. It measures [9.3 s, 59.3 s], extrapolated to 53179;
   - your `[1m]` query uses the same samples.
-  Both verdicts are ratios over the samples present, so they are valid for those intervals. The exact whole-run figure is the LB's own histogram in `/metrics`, a fresh process that served only this load (60000 = vegeta's count), and it lands in the same bucket. `bench/metrics.sh` should wait for a first scrape before starting load (open item in CLAUDE.md).
+  Both verdicts are ratios over the samples present, so they are valid for those intervals. The exact whole-run figure is the LB's own histogram in `/metrics`, a fresh process that served only this load (60000 = vegeta's count), and it lands in the same bucket. `bench/metrics.sh` should wait for a first scrape before starting load. **Fixed in M8 (`b4e9aea`):** it now waits for a Prometheus sample of `lb_routing_decision_seconds_count` newer than the LB container's start before starting load, and records it in `env.txt`. The M5 numbers here predate the fix and were not rerun.
 - **Scope.** One machine, all containers on Docker Desktop, 5 backends (N=5), GETs only. Routing cost grows slowly with N (M3 benchmarks: about 57 ns at N=5 vs 73 ns at N=50 for the lookup alone).
 - **Resume wording should match what was measured.** For example: "routing decision p99 ≤ 2.5 µs (Prometheus histogram bucket) at 1000 rps over 5 backends, including a backend kill and recovery". Don't give it as an exact microsecond value or as end-to-end latency.
 
@@ -1194,3 +1198,253 @@ allocs/op were identical across all three trees (32 / 32 / 49). B/op was 35953 �
 - **Latency.** "LB-added p50 ≈ 0.10–0.18 ms at 1k–10k rps. p99 0.735 ms at 1k and 0.910 ms at 5k. At 10k, median p99 10.6 ms (range 6.1–26.7 ms over 3 reps), with a tail whose cause was not established." Never quote the best 10k rep or a diagnostic run.
 - **Routing.** "Routing decision p99 ≤ 2.5 µs (histogram bucket) at 1k–10k rps." This is not end-to-end latency.
 - **Required context.** Every quote needs the vCPU and keep-alive caveats from "Scope" above.
+
+## M8.5: overload resilience and soak test
+
+Design and rules are in ARCHITECTURE.md "Panic mode (M8.5)", "Soak test (M8.5)" and "TLA+ model (M7)" (updated for M8.5). Phase A sanity runs on the uncommitted tree are not results and are not reported here.
+
+### TLA+ (`make tla`)
+
+| | |
+|---|---|
+| Commit | `935a9a1c00832063a3770bd7e3c01d6c794bb582` ("M8.5: panic threshold, soak test, TLA+ update"), clean tree (`git status --porcelain` empty before the run) |
+| Machine | Apple M1 Pro, 10 CPUs, 17179869184 bytes RAM (16 GiB) |
+| OS | macOS 26.6.2 (build 25G83) |
+| Java | OpenJDK 23.0.2 (Homebrew) |
+| TLC | `tla2tools.jar` v1.7.4, "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)", SHA-256 pinned in `tla/tlc.sh` (unchanged since M7) |
+| TLC settings | `-workers auto` (10 workers) for the correct-model runs and the liveness mutation, `-workers 1` for retry-off, the safety mutations and the witnesses; 3641 MB heap; `-lncheck final` for the two liveness runs |
+| Date | 2026-11-30, run 01:25:57 → 02:02:01 UTC. Nothing else ran on the machine (no Docker load). |
+
+Command, from the repo root: `make tla`.
+
+| Run | Model | Expected | Result | Distinct states | Depth | Wall |
+|---|---|---|---|---|---|---|
+| `LoadBalancer.cfg`: 6 safety properties + `TypeOK`, `RoutableAdmitted`, `AdmittedImpliesUp` (PanicPct 50) | 3 × 3 | no error | no error | 20807680 (376544320 generated) | 36 | 18m22s |
+| Panic off (PanicPct 0), same properties | 3 × 3 | no error | no error | 20807680 (376236304 generated) | 36 | 16m59s |
+| `LoadBalancerLivenessCrash.cfg`: `CrashDetected` | 1 backend, no requests | no error | no error | 64 | 10 | 0m01s |
+| `LoadBalancerLivenessRequests.cfg`: `RequestsAnswered` | 2 × 1 | no error | no error | 80896 (1004432 generated) | 26 | 0m08s |
+| `LoadBalancerBuggy.cfg`: retry off | 3 × 3 | `RetryCoversDialFailure` violated by a first-attempt retryable dial error answered 502 | as expected | 849 | 3 | 0m01s |
+| `Bug=anytarget` / `routedown` / `brokenok` (M7) | 3 × 3 | `AffinityHolds` / `NeverRouteToDown` / `NeverCompleteOnDead` violated | as expected | 73 / 951 / 28042 | 2 / 3 / 5 | ≤ 0m02s each |
+| `Bug=panicabove` | 3 × 3 | `NeverRouteToDown` violated | as expected | 4941 | 4 | 0m01s |
+| `Bug=panicall` | 3 × 3 | `NeverRouteToUnadmitted` violated | as expected | 5708 | 4 | 0m01s |
+| `Bug=nopanic` | 3 × 3 | `PanicRoutesToOwner` violated | as expected | 71276 | 6 | 0m02s |
+| `Bug=keepadm` | 3 × 3 | `AdmittedImpliesUp` violated | as expected | 67 | 2 | 0m01s |
+| `SpecNoProbeFairness` | 1 backend, no requests | `CrashDetected` violated | as expected (TLC: "Temporal properties were violated") | 64 | n/a | 0m01s |
+| Witnesses W1–W15 | 3 × 3 | each violated (situation reachable) | all 15 as expected; traces of 2–7 states | — | — | 0m00s–0m06s each |
+| **Total `make tla`** | | | all checks passed | | | **36m04s** |
+
+TLC's fingerprint-collision estimates (calculated (optimistic) / based on the actual fingerprints): safety 4.0E-4 / 2.7E-6; panic off 4.0E-4 / 8.9E-6; liveness-crash 1.0E-15 / (not printed); liveness-requests 4.1E-9 / 3.4E-10.
+
+How to read these numbers:
+- **Against M7** (`7aa6451`): safety went from 10311616 to 20807680 distinct states (the `adm` bit, `Readdress`) and from 3m41s to 18m22s. Time per distinct state rose too (about 2.5×); TLC was not profiled, so the cause is not established. The liveness runs went from 25m35s (3 × 1) to 9 s in total, on the smaller models justified in ARCHITECTURE.md "Why liveness runs on small models".
+- **The ghost variable** (`upSinceAddr`) is kept. The run without it was stopped before it finished (decided), so only the count with the ghost exists. In the correct model the ghost always equals `adm`, so it cannot add distinct states.
+- **Panic on and off have the same distinct-state count** (the generated counts differ). Not investigated; a plausible reason is that any combination of request and health view that a panic dispatch reaches is also reached without panic by dispatching first and changing health afterwards. Both runs found no error, which is what the check is for.
+- **What is proven.** On the model (3 backends, 3 sessions, one request slot): outside panic mode, the LB only dispatches to a backend whose view is UP or SUSPECT; in panic mode, only to an admitted backend (`NeverRouteToDown`, `NeverRouteToUnadmitted`); and no request succeeds on a dead backend or a crash-severed connection (`NeverCompleteOnDead`). Resume wording must keep the two-invariant framing **with the panic exception**, and "model-checked (TLC)", not "proven for the code".
+- **Mutation and witness counts** measure how fast TLC finds the bug, not the model's size. `make tla-full` (each mutation violates only its target) was not run.
+
+#### Raw output: `make tla`
+
+```
+tla/tlc.sh
+== LoadBalancer.cfg (correct model, safety; 3 backends x 3 sessions)
+   OK: no error. distinct states 20807680, depth 36, TLC 18min, wall 18m22s
+== panic off (PanicPct = 0, safety; 3 backends x 3 sessions)
+   OK: no error. distinct states 20807680, depth 36, TLC 16min, wall 16m59s
+== LoadBalancerLivenessCrash.cfg (correct model, CrashDetected; 1 backend, no requests)
+   OK: no error. distinct states 64, depth 10, TLC 00s, wall 0m01s
+== LoadBalancerLivenessRequests.cfg (correct model, RequestsAnswered; 2 backends x 1 session)
+   OK: no error. distinct states 80896, depth 26, TLC 07s, wall 0m08s
+== LoadBalancerBuggy.cfg (retry off)
+   OK: RetryCoversDialFailure violated by a first-attempt dial error -> 502. distinct states 849, depth 3, TLC 00s, wall 0m01s
+      before: inflight = <<[s |-> s1, b |-> b1, att |-> 1, rt |-> TRUE, ph |-> "dial"]>>
+      after:  inflight = <<None>>, rsp = "502"
+== mutations
+   OK: Bug=anytarget violates AffinityHolds (distinct states 73, depth 2, TLC 00s, wall 0m01s)
+   OK: Bug=routedown violates NeverRouteToDown (distinct states 951, depth 3, TLC 00s, wall 0m01s)
+   OK: Bug=brokenok violates NeverCompleteOnDead (distinct states 28042, depth 5, TLC 01s, wall 0m02s)
+   OK: Bug=panicabove violates NeverRouteToDown (distinct states 4941, depth 4, TLC 00s, wall 0m01s)
+   OK: Bug=panicall violates NeverRouteToUnadmitted (distinct states 5708, depth 4, TLC 00s, wall 0m01s)
+   OK: Bug=nopanic violates PanicRoutesToOwner (distinct states 71276, depth 6, TLC 01s, wall 0m02s)
+   OK: Bug=keepadm violates AdmittedImpliesUp (distinct states 67, depth 2, TLC 00s, wall 0m01s)
+   OK: no Probe fairness violates CrashDetected (distinct states 64, depth n/a, TLC 00s, wall 0m01s)
+== witnesses (each must be violated)
+   OK: W1_DeadButSuspectState reachable in 2 states, wall 0m00s
+   OK: W2_StaleProbeOK reachable in 4 states, wall 0m01s
+   OK: W3_RetryDispatched reachable in 4 states, wall 0m01s
+   OK: W4_RetrySucceeded reachable in 6 states, wall 0m02s
+   OK: W5_CrashMidFlight reachable in 5 states, wall 0m02s
+   OK: W6_DialAfterDownState reachable in 3 states, wall 0m00s
+   OK: W7_PassiveDown reachable in 6 states, wall 0m03s
+   OK: W8_StragglerState reachable in 4 states, wall 0m01s
+   OK: W9_FailedOverState reachable in 2 states, wall 0m01s
+   OK: W10_Failback reachable in 7 states, wall 0m06s
+   OK: W11_NoBackendState reachable in 4 states, wall 0m01s
+   OK: W12_SecondDialError reachable in 5 states, wall 0m01s
+   OK: W13_PanicDispatch reachable in 4 states, wall 0m01s
+   OK: W14_PanicDispatchAlive reachable in 4 states, wall 0m01s
+   OK: W15_AdmissionReset reachable in 2 states, wall 0m00s
+== wall time per run
+   correct                      18m22s
+   panic-off                    16m59s
+   liveness-crash               0m01s
+   liveness-requests            0m08s
+   buggy                        0m01s
+   mut-anytarget                0m01s
+   mut-routedown                0m01s
+   mut-brokenok                 0m02s
+   mut-panicabove               0m01s
+   mut-panicall                 0m01s
+   mut-nopanic                  0m02s
+   mut-keepadm                  0m01s
+   mut-noprobefair              0m01s
+   W1_DeadButSuspectState       0m00s
+   W2_StaleProbeOK              0m01s
+   W3_RetryDispatched           0m01s
+   W4_RetrySucceeded            0m02s
+   W5_CrashMidFlight            0m02s
+   W6_DialAfterDownState        0m00s
+   W7_PassiveDown               0m03s
+   W8_StragglerState            0m01s
+   W9_FailedOverState           0m01s
+   W10_Failback                 0m06s
+   W11_NoBackendState           0m01s
+   W12_SecondDialError          0m01s
+   W13_PanicDispatch            0m01s
+   W14_PanicDispatchAlive       0m01s
+   W15_AdmissionReset           0m00s
+   total (make tla)             36m04s
+make tla: all checks passed (logs in tla/states/log/)
+```
+
+### 15k overload: panic off vs on
+
+| | |
+|---|---|
+| Commit | `935a9a1c00832063a3770bd7e3c01d6c794bb582`. The first run (`knee-panic-off-r1`) had a clean tree; the other five record `dirty=yes` because `docs/RESULTS.md` was being edited (it was the only modified file; no code or config differed). |
+| Machine, OS, Docker, pins, vegeta, Prometheus | Same as M8 (see "Environment (M8 runs)"): Apple M1 Pro, macOS 26.6.2, Docker 29.9.3 / Desktop 4.100.1 (VM 10 CPUs, 7.75 GiB), cpusets vegeta 0-2, LB 3-5, backends 6-8, Prometheus 9 (checked with `docker inspect` in every run), LB `gomaxprocs=3`, vegeta v12.12.0 in a container, `prom/prometheus:v3.5.0` |
+| Arms | **off**: `LB_CONFIG=lb.panic-off.yaml` (`panic_threshold: 0`, the M8 behaviour; banner `panic=0`). **on**: `LB_CONFIG=lb.yaml` (`panic_threshold: 0.5`; banner `panic=0.5`). Same binary. |
+| Date | 2026-11-30, 02:02:20 → 02:18:54 UTC, after `make tla` finished. Nothing else ran on the machine. |
+
+Commands, from the repo root, in this order (off, on, off, on, off, on; each one a fresh compose via `bench/load.sh`):
+
+```
+LABEL=knee-panic-off-r$rep LB_CONFIG=lb.panic-off.yaml RATES=15000 REPS=1 TARGETS=lb HOST_COMPARE=0 PROFILE=0 T3_PREVIEW=0 make load-test
+LABEL=knee-panic-on-r$rep  LB_CONFIG=lb.yaml           RATES=15000 REPS=1 TARGETS=lb HOST_COMPARE=0 PROFILE=0 T3_PREVIEW=0 make load-test
+```
+
+Raw output: `bench/out/load-20261130T020220Z` (off r1), `T020508Z` (on r1), `T020754Z` (off r2), `T021047Z` (on r2), `T021328Z` (off r3), `T021613Z` (on r3). Each run is 10 s warmup + 60 s measured, as in M8. Every number below is over the 60 s window: vegeta numbers from its per-request results, LB counts from the LB's `/metrics` diff, CPU and container memory from `docker stats` (about every 2 s), RSS / heap / goroutines from the LB's `/metrics` at the end of the window.
+
+**Per run:**
+
+| Run | Achieved send rate | Throughput (2xx/s) | Errors (vegeta) | By code | LB 503 "none" | p50 ms | p99 ms | max ms |
+|---|---|---|---|---|---|---|---|---|
+| off r1 | 14712.5 | 11793.1 | 19.5374% (172467) | 503 × 168838, 502 × 3629 | 169586 | 1.917 | 1050.088 | 1531.050 |
+| on r1 | 13781.9 | 13761.7 | 0% (0) | — | 0 | 0.449 | 2510.209 | 3331.214 |
+| off r2 | 14391.2 | 11099.2 | 22.8696% (197473) | 503 × 195595, 502 × 1878 | 195595 | 0.693 | 1541.607 | 2406.498 |
+| on r2 | 12247.9 | 11692.5 | 1.1269% (8281) | 502 × 8281 | 0 | 1.878 | 4638.356 | 7001.979 |
+| off r3 | 15000.1 | 13346.9 | 11.0211% (99191) | 503 × 99191 | 99782 | 0.421 | 968.361 | 1779.830 |
+| on r3 | 12823.0 | 12704.8 | 0.0984% (757) | 502 × 757 | 0 | 0.498 | 3768.630 | 5313.199 |
+
+| Run | Time in panic | Panic entries | State transitions (all 5 backends) | Retries | Passive reports dropped | LB CPU max / median (of 300%) | LB container memory max | LB RSS at end | LB heap in use at end | Goroutines at end |
+|---|---|---|---|---|---|---|---|---|---|---|
+| off r1 | 0 s | 0 | 130 | 0 | 1538 | 297.7 / 202.5% | 1179.6 MiB | 774.7 MiB | 246.7 MiB | 867 |
+| on r1 | 15.721 s | 2 | 46 | 626 | 0 | 301.2 / 194.5% | 1280.0 MiB | 573.1 MiB | 237.0 MiB | 709 |
+| off r2 | 0 s | 0 | 120 | 894 | 0 | 302.0 / 193.0% | 1179.6 MiB | 487.3 MiB | 182.5 MiB | 1135 |
+| on r2 | 27.884 s | 2 | 62 | 33362 | 8191 | 302.2 / 199.8% | 1360.9 MiB | 736.3 MiB | 331.3 MiB | 627 |
+| off r3 | 0 s | 0 | 54 | 566 | 0 | 284.3 / 198.0% | 1311.7 MiB | 753.1 MiB | 368.5 MiB | 739 |
+| on r3 | 18.675 s | 2 | 48 | 18571 | 3265 | 308.8 / 192.3% | 1370.1 MiB | 666.0 MiB | 398.9 MiB | 775 |
+
+Every run was flagged by `bench/loadstat`: NOT-SUSTAINED (all six) and GENERATOR-LIMITED (all but off r3), with the LB at ≥ 90% of its cpuset in every run; backends peaked at 156–181% of 300%. Per-backend transitions were near-identical across backends within a run (each backend cycled UP→SUSPECT→DOWN→RECOVERING→UP 2–3 times in the on runs, 2–6 times in the off runs; full breakdown in each run's `row.txt`). Each on run had exactly two panic episodes, entered at "2 of 5 admitted backends routable" and left at "3 of 5" (LB log, `lb.log`), and the log's episode lengths match `lb_panic_seconds_total`.
+
+**Summary, median [min, max] over 3 runs per arm:**
+
+| | panic off | panic on |
+|---|---|---|
+| Errors | **19.5374% [11.0211, 22.8696]**, almost all 503 with no backend routable | **0.0984% [0, 1.1269]**, all 502, no 503 |
+| Throughput (2xx/s) | 11793.1 [11099.2, 13346.9] | 12704.8 [11692.5, 13761.7] |
+| Achieved send rate | 14712.5 [14391.2, 15000.1] | 12823.0 [12247.9, 13781.9] |
+| p50 ms | 0.693 [0.421, 1.917] | 0.498 [0.449, 1.878] |
+| p99 ms | **1050.088 [968.361, 1541.607]** | **3768.630 [2510.209, 4638.356]** |
+| Time in panic per 60 s | 0 | 18.675 s [15.721, 27.884] |
+| State transitions | 120 [54, 130] | 48 [46, 62] |
+| LB container memory max | **1179.6 MiB [1179.6, 1311.7]** | **1360.9 MiB [1280.0, 1370.1]** |
+| LB RSS at end | 753.1 MiB [487.3, 774.7] | 666.0 MiB [573.1, 736.3] |
+
+How to read this:
+- **Panic mode removed the outage.** With panic off, the CPU-saturated LB marked every healthy backend DOWN, as in M8, and answered 503 with no backend routable for 11–23% of requests. With panic on, there were no 503s in any run; errors were 0 / 757 / 8281 (all 502). Panic did not stop the health flapping (the probes still time out on the saturated LB), but it stopped the flapping from turning into refusals.
+- **The 502s with panic on are not explained by these data.** They come with many retries (626 / 33362 / 18571) and, in r2 and r3, dropped passive reports, so they are dial-phase errors that the single retry did not cover, or errors on established connections. Not investigated.
+- **p99 is worse with panic on** (median 3.77 s vs 1.05 s). The likely reason (not measured per request) is that with panic off a large share of requests got the LB's own 503 without any upstream attempt, while with panic on they were queued behind the saturated LB and served late. The LB is still CPU-saturated in both arms. That is the cost of serving instead of refusing, and it is the case load shedding (not implemented) would address.
+- **The arms did not receive the same load.** vegeta fell further behind with panic on (achieved 12.8k vs 14.7k median), because responses were slower. So "errors" are over different request counts, and the on arm saw about 13% less offered load. Throughput of successful requests is the fairer comparison: median 12704.8 vs 11793.1 per second, with overlapping ranges.
+- **The off arm was worse than the M8 knee run** (6.99% errors in the single M8 run at `b4e9aea`). The 15k cascade varies a lot from run to run (11–23% here); the M8 run is one sample of it.
+- **n = 3 per arm, on a laptop.** All M8 caveats apply (vCPU pinning, keep-alive only).
+
+**LB memory under overload (finding).** At 15k the LB's container memory peaked at **1.18–1.37 GiB** in both arms, with 487–775 MiB RSS and 183–399 MiB heap in use at the end of the window. At 10k in M8 the LB container peaked at 99–169 MiB. The M8 knee run had 973.5 MiB at 15k and 1355.8 MiB at 20k. The LB has no bound on in-flight requests; the likely mechanism is that a saturated LB holds every queued request's goroutine and buffers, but that was not measured. Heap in use per goroutine at the end was 165–527 KiB, which was not investigated either. For M9: the t3.small has 2 GiB of RAM in total, so an overload of this kind could exhaust it. This is part of the load-shedding design note in SPEC.md M9 and ARCHITECTURE.md.
+
+**How to quote:** "Under a 15k rps overload that saturated the LB's 3 vCPUs, panic mode reduced errors from a median 19.5% (all 503, every healthy backend marked DOWN) to 0.1% (0–1.1% over 3 runs), at the cost of a higher p99 (median 3.8 s vs 1.1 s); the LB stayed CPU-saturated and used up to 1.37 GiB." Always with n = 3, the laptop and keep-alive caveats, and the achieved-rate difference.
+
+### Soak test (5k rps, 30 min)
+
+Two runs. **Run 2 is the result: PLATEAU at 5000 rps.** Run 1 was invalidated by the laptop sleeping and is kept below as a record.
+
+#### Run 2 (the result): PLATEAU at 5000 rps
+
+| | |
+|---|---|
+| Commit | `935a9a1c00832063a3770bd7e3c01d6c794bb582`, `dirty=yes`: only documentation was modified (`CLAUDE.md`, `SPEC.md`, `docs/ARCHITECTURE.md`, `docs/RESULTS.md`, `git status --porcelain` before the run); no code or config differed |
+| Command | `caffeinate -s -i make soak-test` (`bench/soak.sh` defaults: 5000 rps, 1800 s, samples every 30 s, heap/goroutine profiles at 60 s and 1790 s), on AC power |
+| Machine, Docker, pins | Same as the 15k runs above; LB `lb.yaml` (panic 0.5), `gomaxprocs=3`, fresh containers |
+| Date | 2026-11-30, load 03:39:51 → 04:09:51 UTC |
+| Raw output | `bench/out/soak-20261130T033939Z` (`verdict.txt`, `verdict.json`, `metrics/`, `pprof/` with the diffs, `stats.txt`, `attack.bin`, `vegeta-report.txt`) |
+
+**Validity checks (all passed):**
+- **No sleep.** `pmset -g log` has no Sleep, Wake or DarkWake event between 19:38 and 20:15 local (UTC−8), which covers the run.
+- **Sampler on time.** All 61 samples were taken 0.015–0.036 s after their due time.
+- **Sustained.** vegeta sent 9000000 requests at 5000.00/s, 100.00% success, all 200. In `soakstat`'s window: 8999696 requests, 0 errors, throughput 4999.8/s.
+- **No panic, no health changes.** `lb_panic_entries_total` stayed 0, and there were 0 state transitions.
+
+**Verdict (`bench/soakstat`, rule in ARCHITECTURE.md "Soak test (M8.5)"):**
+
+| Series | Slope, first half (per min) | Slope, second half (per min) | Second-half 95% CI (per min) | r2 | Growing |
+|---|---|---|---|---|---|
+| heap in use | +1.245e+06 B | −5.987e+04 B | −4.324e+05 .. +3.126e+05 | −3.47% | no |
+| goroutines | +63.39 | +1.235 | −10.21 .. +12.68 | +1.39% | no |
+| RSS | +4.092e+06 B | +9.621e+04 B | −2.273e+05 .. +4.197e+05 | +1.55% | no |
+| open fds | +68.42 | +0.6278 | −5.094 .. +6.349 | +0.77% | no |
+
+**VERDICT at 5000 rps: PLATEAU.** No verdict series grew in the second half. Every first-half slope is positive (the process warms up and opens connections), and every second-half slope's CI includes 0. Detection limit: growth below 5% of the level per 900 s cannot be flagged. Scope: this is at 5000 rps over 30 min; it does not rule out growth at higher concurrency (10k in M8 had far more goroutines and fds).
+
+**Levels.** Second half (900–1799 s, 31 samples): heap in use 19.8–36.4 MiB, RSS 77.9–92.3 MiB, goroutines 1201–1677, open fds 1148–1387. GCs ran at a steady 757 per minute (the context table marks the GC count "growing" because it is a counter; it is not part of the verdict).
+
+**Heap and goroutine diffs** (end − 60 s, `pprof/`): +7734.55 kB in use (pprof units), almost all per-connection buffers (`bufio.NewReaderSize` +3084.01 kB, `bufio.NewWriterSize` +2570.01 kB, `ReverseProxy.copyBuffer` +1056.33 kB, `Transport.dialConn` +1026.06 kB cumulative); the end goroutine profile is dominated by goroutines parked in `net.(*conn).Read`, which are idle keep-alive connections. Between 60 s and the end the LB went from 409 to 1486 goroutines, so the diff follows the number of open connections. Nothing in it points to a leak.
+
+**RSS steps with connection bursts (observed, interpretation not established).** RSS moved in steps, not a slope: 33.6 → 83.0 MiB at 240 s, right after the 210 s bin had a latency spike (p99 73.020 ms, max 363.832 ms), when goroutines jumped from 439 to 2118; and 67.8 → 91.6 MiB at 780 s. It did not come back down after either step. A likely reading, not established, is that a stall makes vegeta open more connections, and the memory used for them is kept. That would fit M8's "RSS grew across reps" without a leak.
+
+**Latency over the run** (per 30 s bin, by send time): p50 0.253–0.289 ms in every bin; p99 0.680–3.763 ms except the 210 s bin (73.020 ms); max per bin 5.430–363.832 ms. vegeta over the whole run: p50 0.264 ms, p99 1.123 ms, max 363.832 ms.
+
+**How to quote:** "A 30-minute soak at 5000 rps (9M requests, 0 errors) showed no leak: heap in use, goroutines, RSS and open fds plateaued in the second half (slopes not distinguishable from 0; growth below 5% per 15 min would not be detected)." Always "at 5k rps", with the laptop and keep-alive caveats.
+
+**Tool note.** `soakstat` prints "(context series below are not part of the verdict)" after both tables; the second line is misplaced (cosmetic, not fixed).
+
+#### Run 1 (invalid, no verdict)
+
+| | |
+|---|---|
+| Commit | `935a9a1c00832063a3770bd7e3c01d6c794bb582`, `dirty=yes` because `docs/RESULTS.md` was being edited (the only modified file) |
+| Setup | `make soak-test` (`bench/soak.sh` defaults: 5000 rps, 1800 s, samples every 30 s, heap/goroutine profiles at 60 s and 1790 s), same machine, Docker and pins as the 15k runs above, LB `lb.yaml` (panic 0.5), fresh containers |
+| Date | 2026-11-30, load started at 02:19:22 UTC (first sample) |
+| Raw output | `bench/out/soak-20261130T021910Z` (samples, profiles, `stats.txt`, a truncated `attack.bin`, `lb.log` saved afterwards) |
+
+**What happened.** The run did not finish: `make soak-test` exited with 137, and `soakstat` never ran.
+1. **The host went to sleep.** macOS `pmset -g log`: "Entering Sleep state due to 'Clamshell Sleep'" at 02:28:47 UTC (lid closed, on battery; the running `caffeinate` does not prevent clamshell sleep on battery), about 565 s into the load. Then dark wakes and maintenance sleeps (02:31:25, 02:32:10, 02:33:08, 02:33:54), and a full wake on AC at 02:35:58.
+2. **The sampler shows the suspensions.** Samples due at 570–720 s were all taken at 726 s (the loop woke late and caught up), and the same at 836–840 s and 1015–1020 s. `docker stats` has no samples between about 483 s and 1136 s.
+3. **Each wake replayed a backlog.** vegeta attacks at a fixed rate, so after a pause it sends what it "missed". The LB then went from about 700 goroutines to 41566 (20782 open fds), entered panic mode 12 times between 02:31:30 and 02:38:00 (`lb.log`), and answered 502 to some requests (5394, 2043, 3543, ... per 30 s sample).
+4. **The load generator was OOM-killed.** VM kernel log (`dmesg`): "Out of memory: Killed process 43881 (vegeta) total-vm:8973916kB, anon-rss:6825308kB", a global OOM in the 7.75 GiB VM, at about 02:37 UTC. The LB was not killed (`OOMKilled=false` on every container), but from then on it had no load.
+
+**Verdict: none.** The run violates the rule's precondition (a sustained, uninterrupted 30 min at 5k rps), so it says nothing either way about a leak. The heap diff was taken at 1790 s, 12+ min after load stopped, so it is not a valid end-of-load profile either.
+
+**The undisturbed part (0–480 s, 17 samples)** looked steady, as context only, not a verdict: exactly 5000 rps (149937–150048 requests per 30 s), no errors, no state transitions, heap in use 11.1–20.4 MiB, RSS 38.7–48.3 MiB, goroutines falling from 1161 to 640–841, open fds 573–834, LB CPU about 93–98% of its 300%. Eight minutes is too short to rule out a leak.
+
+**Unexplained: RSS grew while the LB was idle.** After vegeta died (no requests, 19–23 goroutines), RSS rose from 106.2 MiB (1320 s) to 436.2 MiB (1799 s). Over the same samples Go reported heap in use flat at 33–52 MiB and 870–876 MiB of heap released to the OS (`go_memstats_heap_released_bytes`). The OS's RSS and Go's accounting disagree. One candidate is the kernel re-backing released pages (e.g. transparent huge pages), but it was not investigated. It is relevant to the M8 "RSS grew across reps" finding and should be looked at on Linux/EC2 (M9).
+
+Run 2 above was run with `caffeinate -s -i` on AC power and checked for sleep and sampler lateness. `bench/soak.sh` itself does not check either yet.
+

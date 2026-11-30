@@ -216,7 +216,7 @@ Model in `tla/LoadBalancer.tla`:
 - IAM role for the LB allowing `ec2:DescribeInstances` only.
 - Outputs: LB public DNS.
 - AWS Budget alarm at $10.
-- Design note (from M8.5): no load shedding yet. Revisit a max in-flight limit (fast 503) with the limit sized for the t3.small.
+- Design note (from M8.5): no load shedding yet. Revisit a max in-flight limit (fast 503) with the limit sized for the t3.small. Two M8.5 findings make the case (RESULTS.md "15k overload"): with panic on, the saturated LB served instead of refusing but its p99 rose to seconds; and in both arms its container memory peaked at 1.18–1.37 GiB (99–169 MiB at 10k), unbounded because nothing limits in-flight requests. The t3.small has 2 GiB in total, so a similar overload could exhaust it. A limit should bound memory as well as latency.
 **Accept:** `make tf-plan` is clean; after I approve `apply`, curl the LB DNS, terminate one backend instance, ASG replaces it, LB picks it up automatically. Document results, then `terraform destroy`.
 
 ### M10 — Docs and demo
