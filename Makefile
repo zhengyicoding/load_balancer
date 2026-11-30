@@ -63,11 +63,16 @@ soak-test:
 # profile (never hard-coded); region is fixed to us-east-2 in the config.
 # Instances clone and build TF_VAR_git_commit from GitHub, so tf-plan requires
 # a clean tree whose HEAD is on origin.
+#
+# The AWS variables are target-specific: they apply only to the tf-* and aws-*
+# targets (and their prerequisites), never to build/test/lint, so CI (which
+# has no lb-project profile) and the Go tests don't see them.
 TF_DIR ?= deploy/terraform
 TF ?= terraform -chdir=$(TF_DIR)
-export AWS_PROFILE ?= lb-project
-export AWS_REGION := us-east-2
-export TF_VAR_git_commit ?= $(shell git rev-parse HEAD)
+AWS_TARGETS := tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy aws-spread aws-replace aws-rss
+$(AWS_TARGETS): export AWS_PROFILE ?= lb-project
+$(AWS_TARGETS): export AWS_REGION := us-east-2
+$(AWS_TARGETS): export TF_VAR_git_commit ?= $(shell git rev-parse HEAD)
 
 tf-init:
 	$(TF) init -input=false

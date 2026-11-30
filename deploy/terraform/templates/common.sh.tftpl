@@ -15,7 +15,7 @@ step docker-ready
 # RAM); removed right after so it cannot affect the running service.
 fallocate -l 2G /swapfile-build
 chmod 600 /swapfile-build
-mkswap -q /swapfile-build
+mkswap /swapfile-build >/dev/null
 swapon /swapfile-build
 step swap-on
 

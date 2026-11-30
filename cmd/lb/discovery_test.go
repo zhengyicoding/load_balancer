@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,7 +17,26 @@ type nopSink struct{}
 
 func (nopSink) SetMembership(context.Context, []config.Backend) error { return nil }
 
+// hermeticAWSEnv isolates the AWS SDK from the machine's AWS setup: no
+// profile, and empty shared config/credentials files. Without it the ec2 case
+// depends on the environment (e.g. AWS_PROFILE naming a profile that exists
+// locally but not in CI).
+func hermeticAWSEnv(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, f := range []string{"config", "credentials"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_DEFAULT_PROFILE", "")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(dir, "config"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
+}
+
 func TestNewDiscovery(t *testing.T) {
+	hermeticAWSEnv(t)
 	tests := []struct {
 		name    string
 		mutate  func(c *config.Config)
