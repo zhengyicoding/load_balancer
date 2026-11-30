@@ -1448,3 +1448,140 @@ Two runs. **Run 2 is the result: PLATEAU at 5000 rps.** Run 1 was invalidated by
 
 Run 2 above was run with `caffeinate -s -i` on AC power and checked for sleep and sampler lateness. `bench/soak.sh` itself does not check either yet.
 
+## M9: AWS deployment (AWS results)
+
+Everything in this section was measured on AWS (us-east-2) or from the laptop against AWS. None of it is comparable to the laptop/Docker numbers of M4–M8.5.
+
+### Environment (M9 runs)
+
+| | |
+|---|---|
+| Deployed commit | `0204d79fa3f31d8db88052a0147db6e3ffcac15a` (`git_commit`; every instance fetched and built it at boot). The first apply (`619150f`) failed (see "First apply"). |
+| Scripts | Run from the laptop at `0204d79` with two uncommitted fixes, committed together with this section: `bench/aws/spread.sh` (strip the newline the backend's JSON ends with; used for spread run 2) and `bench/awsstat` `reqs` (count requests by `lb_routing_decision_seconds_count`; recomputed after the replace run, `reqs-corrected.txt`). The LB and backends were unchanged. |
+| Region, network | us-east-2, VPC 10.20.0.0/16, public subnets in us-east-2a / 2b, no NAT (`deploy/terraform`) |
+| LB | `i-02988b6d1f0d0d38b`, t3.small (2 vCPU, 2 GiB, `unlimited` credits), us-east-2a, banner `gomaxprocs=2 panic=0.5 discovery=ec2/10s retry=true`, container memory limit 1536m, config `deploy/aws/lb.yaml` |
+| Backends | t3.micro (2 vCPU, 1 GiB), ASG `lb-m9-backend` min 2 / max 6 / desired 2, target tracking CPU 60%, warmup 360 s, `BACKEND_ADMIN=false` |
+| OS, Docker, Go | Amazon Linux 2023.12.20261127 (`ami-07c7e8b60dec8165c`), kernel 6.18.62-127.181.amzn2023.x86_64, Docker 25.0.18, build image `golang:1.25-alpine` (go1.25.14 linux/amd64, `sha256:1ae0735f…b59`); THP `enabled: always [madvise] never` |
+| Client | The laptop (Apple M1 Pro, macOS 26.6.2) over the internet from a campus network: curl 8.7.1, vegeta v12.12.0 (darwin/arm64, `go install`), aws-cli 2.42.5, Terraform v1.17.2, provider hashicorp/aws 6.73.0 |
+| Date (UTC) | 2026-11-30. Apply 05:14:47 → 05:15:42; spread 05:38:29; replace 05:40:11 → 05:44:28; rss 05:50:47 → 06:05:11 |
+
+Commands, from the repo root, in this order (with `deploy/terraform/terraform.tfvars` holding `my_ip_cidr` and `budget_email`):
+
+```
+make tf-plan && CONFIRM=yes make tf-apply      # second apply, git_commit = 0204d79 (TF_VAR_git_commit defaults to HEAD)
+make aws-spread                                # N=30
+CONFIRM=yes make aws-replace                   # terminates the first InService backend
+make aws-rss                                   # idle 60 s, 100 rps x 180 s from the laptop, idle 600 s
+```
+
+Raw output: `bench/out/aws-spread-20261130T053829Z` (run 2; run 1 is `T053806Z`), `bench/out/aws-replace-20261130T054011Z`, `bench/out/aws-rss-20261130T055047Z`. Boot logs (`/var/log/{lb,backend}-boot.log`) and the LB's `docker logs -t` were read over SSM Run Command, and the relevant lines are quoted below.
+
+### First apply (`619150f`, 05:05 UTC): two failures, both fixed
+
+1. **ASG launches failed with "Authentication Failure".** Terraform created the ASG, and AWS created the `AWSServiceRoleForAutoScaling` service-linked role with it at 05:05:45. The ASG's first two launches ran at 05:05:52, 7 s later, and failed. Terraform's capacity wait failed, it marked the ASG tainted, and it never created the scaling policy. The ASG's own retry at 05:06:53 launched both instances. This fits IAM propagation of the brand-new role, but that was not proven. Fix: `terraform untaint` (state only), then the second apply updated the ASG in place.
+2. **Every instance's boot script stopped at `mkswap -q`.** Amazon Linux 2023's `mkswap` has no `-q`. The LB log shows `mkswap: invalid option -- 'q'` at 05:07:02.7. Fix in `0204d79`, checked by running the shared boot steps in an `amazonlinux:2023` container.
+
+The second apply replaced the LB (its user-data changed) and gave the launch template a new version. The ASG's instance refresh (`ae0507f0…`) replaced the two broken backends one at a time: InProgress at 05:15:52, `Successful` at 05:27:40, with no manual terminations.
+
+### Boot timings
+
+From each instance's boot log (instance clock, ms) and the EC2 LaunchTime (AWS clock, whole seconds):
+
+| Instance | Role, AZ | LaunchTime | Script start | dnf + Docker | Clone | Image build | Swap off + `docker run` | Launch → container started |
+|---|---|---|---|---|---|---|---|---|
+| `i-0e1d307f004e60aa9` | backend, 2b | 05:15:09 | 05:15:21.794 | 67.557 s | 0.431 s | 41.264 s | 1.818 s | **123.9 s** |
+| `i-06de4e8b8b1e7575f` | backend, 2a | 05:21:19 | 05:21:36.405 | 68.729 s | 0.406 s | 41.782 s | 1.887 s | **130.2 s** |
+| `i-0339392543e2f0dbe` | backend, 2a (replace run) | 05:42:11 | 05:42:24.372 | 68.365 s | 0.448 s | 41.828 s | 2.036 s | **126.0 s** |
+| `i-02988b6d1f0d0d38b` | LB, 2a | 05:15:21 | 05:15:49.226 | 129.980 s | 0.583 s | **1174.786 s (19 min 35 s)** | 8.390 s | **22 min 22 s** |
+
+The "Clone" column includes turning on the swapfile (under 0.1 s). On the backends, the time is about 2 minutes, split between `dnf install docker git` and the Go build of `cmd/backend`. For comparison, the first apply's LB did dnf + Docker in 65.8 s (05:05:56.9 → 05:07:02.7), so that step varies by about 2× between instances.
+
+**The LB build is the outlier: 19 min 35 s on the t3.small, because the build ran out of memory.** `cmd/lb` links the AWS SDK's `service/ec2` package. Two `free -m` snapshots taken over SSM during the build (MiB):
+
+| Time (UTC) | Mem used | Mem free | Available | Swap used (of 2047) | Load avg (1 min) |
+|---|---|---|---|---|---|
+| 05:21:51 (build 4 min in) | 1675 | 131 | 109 | 1023 | 2.86 |
+| 05:27:51 (build 10 min in) | 1726 | 73 | 54 | 1528 | 3.15 |
+| after the build (05:37+; swap removed) | 264 | 1202 | 1503 | 0 | — |
+
+The temporary 2 GiB swapfile was needed (without it the compile would likely have been OOM-killed), and with it the compile thrashed. The LB container started with 0 restarts and `OOMKilled=false`. **Consequence: replacing the LB instance takes about 22 minutes.** Backend replacement is not affected (`cmd/backend` doesn't import the SDK). Not fixed in M9. Options: build the LB binary off the instance (registry or release artifact), or limit compile parallelism; to be decided.
+
+### Discovery at LB start
+
+LB log (`docker logs -t`, LB host clock):
+
+```
+2026-11-30T05:37:42.963428385Z lb listening on [::]:8080 (metrics on [::]:9100) with 0 backends (... panic=0.5 discovery=ec2/10s pprof=true gomaxprocs=2)
+2026-11-30T05:37:43.151033242Z discovery: membership changed: added=[i-06de4e8b8b1e7575f i-0e1d307f004e60aa9] removed=[] readdressed=[] (2 backends)
+2026-11-30T05:37:44.112920974Z health: backend i-0e1d307f004e60aa9 RECOVERING -> UP (ProbeOK)
+2026-11-30T05:37:44.204161118Z health: backend i-06de4e8b8b1e7575f RECOVERING -> UP (ProbeOK)
+```
+
+The first EC2 sweep found both backends 188 ms after the LB started (its IAM role's `ec2:DescribeInstances` worked through IMDSv2 with hop limit 2). Both were already serving, so they were UP 1.150 / 1.241 s after start (3 probes).
+
+### Spread (`make aws-spread`, N = 30, no cookie)
+
+Run 2 (`aws-spread-20261130T053829Z`): **30 × 200; 18 to `i-06de4e8b8b1e7575f`, 12 to `i-0e1d307f004e60aa9`.** The LB handled 30 requests (`lb_routing_decision_seconds_count` delta), so 0 came from other clients. Run 1 (`T053806Z`, same tally method, before the parsing fix) had 30 × 200 split 16 / 14; its summary mis-parsed the lines, but the raw responses are valid. Each request is a new session with a random key, so the split is a random 30-key sample of the ring, not a balance measurement.
+
+### Backend replacement (`CONFIRM=yes make aws-replace`)
+
+Victim `i-06de4e8b8b1e7575f` (UP); replacement `i-0339392543e2f0dbe`. t0 = the `terminate-instances` call, 2026-11-30T05:40:18.401Z (laptop clock). `/debug/backends` was polled every 1 s (253 polls, 0 failed). Poll times are upper bounds with 1 s resolution. LB log times are on the LB host's clock, and ASG and EC2 times on AWS's clock. All three are NTP-synced, but the skew between them was not measured.
+
+| t − t0 | Event | Source |
+|---|---|---|
+| +1.677 s | victim UP → SUSPECT (ProbeFail) | LB log 05:40:20.078 |
+| +2.184 s | victim SUSPECT → DOWN (ProbeFail) | LB log 05:40:20.585; poll +2.408 s |
+| +4.720 s | victim removed from membership (EC2 sweep no longer lists it as running) | LB log 05:40:23.121; poll +5.359 s |
+| **+111.842 s** | ASG activity "Terminating EC2 instance: i-06de4e8b8b1e7575f" starts | ASG 05:42:10.243 |
+| +113.367 s | ASG activity "Launching a new EC2 instance: i-0339392543e2f0dbe" | ASG 05:42:11.768 |
+| +124.668 s | replacement added (RECOVERING), first probe refused → DOWN | LB log 05:42:23.069; poll +125.362 s (listed as DOWN) |
+| +238.648 s | replacement container started (125.3 s after the launch activity) | boot log 05:44:17.049 |
+| +239.112 s | replacement DOWN → RECOVERING (ProbeOK) | LB log 05:44:17.513 |
+| **+240.102 s** | replacement RECOVERING → UP (admitted, serving) | LB log 05:44:18.503; poll +240.360 s |
+
+How to read this:
+- **The LB reacted in seconds.** Not routable 2.2 s after the terminate call, removed 4.7 s after it.
+- **The ASG reacted after about 112 s.** Its replacement started 111.8 s after the terminate call. This is the ASG's own detection delay (EC2 health checks), not the LB's. With the ~2-minute boot, it dominates the 240 s from terminate to the replacement serving.
+- **The replacement entered the ring about 11 s after launch.** It was in the next 10 s EC2 sweep, 11.3 s after the launch activity, 2 minutes before its container was up. RECOVERING → DOWN on the first refused probe is the M4 rule (any probe failure in RECOVERING → DOWN). It had never been UP, so it was never admitted and got no traffic, panic mode included.
+- **It was admitted 1.45 s after its container started.**
+
+**Panic mode: not entered.** `lb_panic_entries_total` 0 → 0, `lb_panic_seconds_total` 0 → 0, `lb_panic_mode` 0 at both scrapes, and no panic line in the LB log. While the victim was DOWN (05:40:20.585 → 05:40:23.121), 1 of 2 admitted backends was routable: `1 × 10000 < 5000 × 2` is false, so exactly 0.5 is not panic. After removal it was 1 of 1. The booting replacement was never admitted, so it never counted.
+
+**Client requests: none failed.** 365 curls (one every 0.5 s, each a new session) from before the terminate to after the replacement was UP: **365 × 200**. `lb_retries_total` 0 → 0. `lb_failovers_total` 0 → 97: requests whose ring owner was not routable, served by the next routable backend. Most fall in the replacement's ~115 s in the ring as DOWN; the victim was DOWN and still in the ring for 2.5 s. The LB handled 365 requests (`lb_routing_decision_seconds_count` 60 → 425), the same number the script sent, so 0 came from other clients. The script's first summary printed −40 "beyond sent". That was an artifact: discovery deleted the victim's `lb_requests_total` series (`metrics.ForgetBackend`, the M5/M6 contract), and the old `awsstat reqs` subtracted its pre-run 34. `awsstat reqs` now counts by `lb_routing_decision_seconds_count`, which the LB observes once per request and which survives backend removal. It lists deleted series separately (`reqs-corrected.txt`, and a test case with these numbers).
+
+### LB memory on Linux: RSS vs Go's accounting (`make aws-rss`)
+
+The M8.5 question: in Docker Desktop, the idle LB's RSS grew 106 → 436 MiB while Go reported about 870 MiB of heap released. Here: 69 samples every ~10 s of `/metrics`. Phases were idle 60 s, then **100 rps for 180 s from vegeta on the laptop over the internet** (a modest rate, labelled as such: not an AWS load test, and its latencies include the internet path), then idle 600 s. The LB's own `/proc` and cgroup data was read over SSM at 4 phase boundaries.
+
+| Series (MiB) | idle0 (6 samples) | load (18) | idle (45) |
+|---|---|---|---|
+| RSS (`process_resident_memory_bytes`) | 19.8–19.9 | 19.8–21.1 | 19.9–20.6 |
+| heap in use | 3.4–4.3 | 3.6–4.8 | 3.3–4.5 |
+| heap released | 2.4–2.5 | 1.5–2.5 | 2.0–2.7 |
+| Go sys | 13.3 | 13.3 | 13.3 |
+| RSS − (Go sys − released) | 9.0 | 9.0–9.3 | 9.2–9.4 |
+| goroutines | 17 | 17–77 | 15–50 |
+
+| Host snapshot (SSM) | VmRSS | RssAnon | RssFile | AnonHugePages | cgroup anon_thp | restarts / OOM |
+|---|---|---|---|---|---|---|
+| 0 start | 20436 kB | 7848 kB | 12588 kB | 0 kB | 0 | 0 / false |
+| 1 before load | 20328 kB | 7740 kB | 12588 kB | 0 kB | 0 | 0 / false |
+| 2 after load | 21068 kB | 8352 kB | 12716 kB | 0 kB | 0 | 0 / false |
+| 3 end | 20804 kB | 8088 kB | 12716 kB | 0 kB | 0 | 0 / false |
+
+Load phase (vegeta): 18000 requests at 100.01/s, 100% success (all 200), latency p50 65.657 ms, p99 153.193 ms, max 379.459 ms (internet round trip included). The LB handled 18001, so 1 request came from another client.
+
+**Result: no RSS growth, and the M8.5 question remains open.**
+- At this load the LB's RSS stayed at about 20 MiB through load and 10 min of idle. RSS was a near-constant 9 MiB above what Go believes it holds; the RssFile of about 12.6 MiB (the mapped binary) accounts for that.
+- This run did not recreate the M8.5 conditions. There, the growth followed an overload with about 41k goroutines and about 870 MiB of heap released. Here the heap never exceeded 5 MiB in use, and no more than 77 goroutines ran. So it neither confirms nor rules out the M8.5 behaviour.
+- **One relevant fact for the THP hypothesis:** on this host THP is `madvise`, and the LB had 0 kB AnonHugePages in every snapshot. Docker Desktop's THP setting was not recorded in M8.5.
+- Recreating the M8.5 conditions here would need a burst large enough to grow the heap to hundreds of MiB. On the t3.small that means close to saturation, which M9 avoids by decision. Not done.
+
+**Sampling gap.** No samples between 06:01:07 and 06:03:49 UTC (161.9 s, idle phase only). The laptop went to idle sleep: `pmset -g log` shows "Entering Sleep state due to 'Idle Sleep'" at 22:01:14 PST and "Wake from Deep Idle" at 22:03:48 PST. The LB on EC2 kept running. The load phase was not affected, and the idle samples on either side agree. Future runs should use `caffeinate -s -i make aws-rss`.
+
+### How to quote M9
+
+- "Deployed on AWS with Terraform: an LB (t3.small) with EC2-tag discovery in front of an auto-scaling backend group (t3.micro, 2–6). When a backend was terminated, the LB stopped routing to it within about 2 s and dropped it from membership within 5 s. The ASG launched a replacement about 112 s later, and the replacement was serving 240 s after the terminate, with 0 of 365 client requests failing and panic mode not entered." One run, with the clock caveats above.
+- Never quote the replacement time as the LB's failover time: about 112 s of it is the ASG's detection and about 2 minutes is the boot-time build.
+- The boot times are build-at-boot numbers on these instance types: about 2 min for a backend, about 22 min for the t3.small LB (memory-bound compile).
+- The rss result is "no growth at 100 rps (laptop-side, over the internet)". It does not answer the M8.5 idle-RSS question.

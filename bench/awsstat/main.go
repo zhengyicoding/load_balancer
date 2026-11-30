@@ -9,9 +9,10 @@
 //	    each backend appeared, changed state and disappeared, plus a summary
 //	    for the victim and the replacement(s) (IDs absent from the first poll).
 //	awsstat reqs -before FILE -after FILE [-sent N]
-//	    Diffs lb_requests_total between two /metrics scrapes: total, by code,
-//	    by backend. With -sent, prints how many requests the LB counted beyond
-//	    the ones the script sent (internet scanners hitting port 80, etc.).
+//	    Counts the requests the LB handled between two /metrics scrapes
+//	    (lb_routing_decision_seconds_count) and breaks lb_requests_total down
+//	    by code and backend. With -sent, prints how many requests the LB
+//	    handled beyond the ones the script sent (internet scanners, etc.).
 //	awsstat rss -dir DIR
 //	    Reads DIR/samples.tsv ("k<TAB>unix_ms<TAB>phase<TAB>file") and prints
 //	    the LB's RSS next to Go's heap accounting for each sample.
@@ -395,27 +396,66 @@ func readExposition(path string) ([]promSample, error) {
 	return parseExposition(f)
 }
 
-// ReqDiff is lb_requests_total(after) − lb_requests_total(before).
+// ReqDiff compares two /metrics scrapes.
+//
+// Handled is the increase of lb_routing_decision_seconds_count: the LB
+// observes it exactly once per request, before any error check (so its own
+// 503s count too), and it is unlabelled, so it survives backend removal. It
+// is the total used to detect other clients.
+//
+// The lb_requests_total breakdown covers only series present in the after
+// scrape (absent before = 0). A backend removed by discovery has its series
+// deleted (metrics.ForgetBackend), so its requests can't be diffed; those
+// series are listed in Forgotten with their before value instead of being
+// subtracted.
 type ReqDiff struct {
-	Total     float64
-	ByCode    map[string]float64
-	ByBackend map[string]float64
+	Handled    float64
+	HasHandled bool
+	Total      float64
+	ByCode     map[string]float64
+	ByBackend  map[string]float64
+	Forgotten  map[string]float64 // backend -> its before total
+}
+
+func seriesKey(s promSample) string {
+	return s.labels["backend"] + "\x00" + s.labels["code"]
 }
 
 func reqDiff(before, after []promSample) ReqDiff {
-	d := ReqDiff{ByCode: map[string]float64{}, ByBackend: map[string]float64{}}
-	add := func(ss []promSample, sign float64) {
-		for _, s := range ss {
-			if s.name != "lb_requests_total" {
-				continue
-			}
-			d.Total += sign * s.value
-			d.ByCode[s.labels["code"]] += sign * s.value
-			d.ByBackend[s.labels["backend"]] += sign * s.value
+	d := ReqDiff{ByCode: map[string]float64{}, ByBackend: map[string]float64{}, Forgotten: map[string]float64{}}
+	prev := map[string]float64{}
+	afterKeys := map[string]bool{}
+	var hb, ha float64
+	var okb, oka bool
+	for _, s := range before {
+		switch {
+		case s.name == "lb_requests_total":
+			prev[seriesKey(s)] = s.value
+		case s.name == "lb_routing_decision_seconds_count" && len(s.labels) == 0:
+			hb, okb = s.value, true
 		}
 	}
-	add(after, 1)
-	add(before, -1)
+	for _, s := range after {
+		switch {
+		case s.name == "lb_requests_total":
+			k := seriesKey(s)
+			afterKeys[k] = true
+			v := s.value - prev[k]
+			d.Total += v
+			d.ByCode[s.labels["code"]] += v
+			d.ByBackend[s.labels["backend"]] += v
+		case s.name == "lb_routing_decision_seconds_count" && len(s.labels) == 0:
+			ha, oka = s.value, true
+		}
+	}
+	for _, s := range before {
+		if s.name == "lb_requests_total" && !afterKeys[seriesKey(s)] {
+			d.Forgotten[s.labels["backend"]] += s.value
+		}
+	}
+	if okb && oka {
+		d.Handled, d.HasHandled = ha-hb, true
+	}
 	for _, m := range []map[string]float64{d.ByCode, d.ByBackend} {
 		for k, v := range m {
 			if v == 0 {
@@ -445,11 +485,19 @@ func cmdReqs(args []string) error {
 	}
 	d := reqDiff(b, a)
 	w := os.Stdout
-	fmt.Fprintf(w, "lb_requests_total delta: %.0f\n", d.Total)
+	if d.HasHandled {
+		fmt.Fprintf(w, "requests handled by the LB (lb_routing_decision_seconds_count delta): %.0f\n", d.Handled)
+	} else {
+		fmt.Fprintln(w, "requests handled by the LB: lb_routing_decision_seconds_count missing")
+	}
+	fmt.Fprintf(w, "lb_requests_total delta over series still exported: %.0f\n", d.Total)
 	fmt.Fprintf(w, "  by code:    %s\n", fmtCounts(d.ByCode))
 	fmt.Fprintf(w, "  by backend: %s\n", fmtCounts(d.ByBackend))
-	if *sent >= 0 {
-		fmt.Fprintf(w, "  sent by this script: %d; counted beyond that (other clients, e.g. scanners): %.0f\n", *sent, d.Total-float64(*sent))
+	if len(d.Forgotten) > 0 {
+		fmt.Fprintf(w, "  removed backends (series deleted, requests during the run not countable; total before): %s\n", fmtCounts(d.Forgotten))
+	}
+	if *sent >= 0 && d.HasHandled {
+		fmt.Fprintf(w, "  sent by this script: %d; handled beyond that (other clients, e.g. scanners): %.0f\n", *sent, d.Handled-float64(*sent))
 	}
 	return nil
 }

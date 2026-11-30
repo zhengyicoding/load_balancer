@@ -114,31 +114,79 @@ func TestSummarize(t *testing.T) {
 }
 
 func TestReqDiff(t *testing.T) {
-	before := `# HELP lb_requests_total x
+	tests := []struct {
+		name   string
+		before string
+		after  string
+		want   ReqDiff
+	}{
+		{
+			name: "new series and unchanged ones",
+			before: `# HELP lb_requests_total x
 lb_requests_total{backend="i-a",code="200"} 10
 lb_requests_total{backend="none",code="503"} 2
+lb_routing_decision_seconds_count 12
 go_goroutines 7
-`
-	after := `lb_requests_total{backend="i-a",code="200"} 25
+`,
+			after: `lb_requests_total{backend="i-a",code="200"} 25
 lb_requests_total{backend="i-b",code="200"} 4
 lb_requests_total{backend="i-a",code="404"} 3
 lb_requests_total{backend="none",code="503"} 2
-`
-	b, err := parseExposition(strings.NewReader(before))
-	if err != nil {
-		t.Fatal(err)
+lb_routing_decision_seconds_count 34
+`,
+			want: ReqDiff{
+				Handled: 22, HasHandled: true, Total: 22,
+				ByCode:    map[string]float64{"200": 19, "404": 3},
+				ByBackend: map[string]float64{"i-a": 18, "i-b": 4},
+				Forgotten: map[string]float64{},
+			},
+		},
+		{
+			// The M9 replace run: the victim's series was deleted when
+			// discovery removed it; its before value must not be subtracted.
+			name: "removed backend is forgotten, not subtracted",
+			before: `lb_requests_total{backend="victim",code="200"} 34
+lb_requests_total{backend="victim",code="502"} 0
+lb_requests_total{backend="i-a",code="200"} 26
+lb_routing_decision_seconds_count 60
+`,
+			after: `lb_requests_total{backend="i-a",code="200"} 379
+lb_requests_total{backend="repl",code="200"} 6
+lb_routing_decision_seconds_count 425
+`,
+			want: ReqDiff{
+				Handled: 365, HasHandled: true, Total: 359,
+				ByCode:    map[string]float64{"200": 359},
+				ByBackend: map[string]float64{"i-a": 353, "repl": 6},
+				Forgotten: map[string]float64{"victim": 34},
+			},
+		},
+		{
+			name:   "no routing histogram",
+			before: `lb_requests_total{backend="i-a",code="200"} 1` + "\n",
+			after:  `lb_requests_total{backend="i-a",code="200"} 2` + "\n",
+			want: ReqDiff{
+				Total:     1,
+				ByCode:    map[string]float64{"200": 1},
+				ByBackend: map[string]float64{"i-a": 1},
+				Forgotten: map[string]float64{},
+			},
+		},
 	}
-	a, err := parseExposition(strings.NewReader(after))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := ReqDiff{
-		Total:     22,
-		ByCode:    map[string]float64{"200": 19, "404": 3},
-		ByBackend: map[string]float64{"i-a": 18, "i-b": 4},
-	}
-	if got := reqDiff(b, a); !reflect.DeepEqual(got, want) {
-		t.Errorf("reqDiff = %+v, want %+v", got, want)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, err := parseExposition(strings.NewReader(tt.before))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := parseExposition(strings.NewReader(tt.after))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := reqDiff(b, a); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("reqDiff = %+v\nwant %+v", got, tt.want)
+			}
+		})
 	}
 }
 

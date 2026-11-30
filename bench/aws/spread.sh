@@ -19,7 +19,7 @@ log "debug/backends: $(curl -sf -m 5 "$METRICS_URL/debug/backends")" | tee "$OUT
 scrape "$OUT/metrics-before.txt"
 : >"$OUT/responses.tsv"
 for i in $(seq 1 "$N"); do
-	body=$(curl -s -m 5 -w '\t%{http_code}' "$LB_URL/") || body=$'curl-error\t000'
+	body=$(curl -s -m 5 -w '\t%{http_code}' "$LB_URL/" | tr -d '\n') || body=$'curl-error\t000'
 	printf '%s\t%s\n' "$(utc)" "$body" >>"$OUT/responses.tsv"
 done
 scrape "$OUT/metrics-after.txt"
