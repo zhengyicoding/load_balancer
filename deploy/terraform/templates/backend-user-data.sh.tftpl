@@ -1,0 +1,20 @@
+#!/bin/bash
+# Backend instance boot (M9, Auto Scaling group). Builds cmd/backend from the
+# pinned commit. Its ID is the EC2 instance ID, the same ID the LB's EC2
+# discovery uses, so response bodies and /debug/backends name the same host.
+# Until the container is up, /healthz is refused: the LB keeps this instance
+# RECOVERING and unadmitted, so it gets no traffic, even in panic mode.
+set -Eeuo pipefail
+${common}
+
+TOKEN=$(curl -sS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+INSTANCE_ID=$(curl -sS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+
+build_image backend
+docker run -d --name backend \
+  --restart unless-stopped \
+  --log-opt max-size=50m --log-opt max-file=3 \
+  -e "BACKEND_ID=$INSTANCE_ID" -e BACKEND_ADMIN=false \
+  -p 9000:9000 \
+  'backend:${git_commit}'
+step "started id=$INSTANCE_ID"

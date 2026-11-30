@@ -67,7 +67,7 @@ An HTTP layer-7 load balancer that spreads traffic across many backend servers, 
 └── SPEC.md
 ```
 
-Makefile targets: `build`, `test`, `bench`, `lint` (`go vet` + `staticcheck`), `up` / `down` (compose), `tla`, `failover-test`, `tf-plan`.
+Makefile targets: `build`, `test`, `bench`, `lint` (`go vet` + `staticcheck`), `up` / `down` (compose), `tla`, `failover-test`, `tf-plan` (M9 adds `tf-init`, `tf-fmt`, `tf-validate`, `tf-apply`, `tf-destroy`, `aws-spread`, `aws-replace`, `aws-rss`).
 
 ---
 
@@ -218,6 +218,17 @@ Model in `tla/LoadBalancer.tla`:
 - AWS Budget alarm at $10.
 - Design note (from M8.5): no load shedding yet. Revisit a max in-flight limit (fast 503) with the limit sized for the t3.small. Two M8.5 findings make the case (RESULTS.md "15k overload"): with panic on, the saturated LB served instead of refusing but its p99 rose to seconds; and in both arms its container memory peaked at 1.18–1.37 GiB (99–169 MiB at 10k), unbounded because nothing limits in-flight requests. The t3.small has 2 GiB in total, so a similar overload could exhaust it. A limit should bound memory as well as latency.
 **Accept:** `make tf-plan` is clean; after I approve `apply`, curl the LB DNS, terminate one backend instance, ASG replaces it, LB picks it up automatically. Document results, then `terraform destroy`.
+**Decisions and deviations (M9, user-approved):**
+- **Account constraints.** AWS free plan; region **us-east-2 only** (an organization SCP denies the others; the provider's `region` variable is validated to it). Credentials only from the AWS CLI profile `lb-project` (`AWS_PROFILE`, exported by the Makefile). Never create Organizations or Control Tower resources. Terraform is the only write path; `apply`/`destroy` only after asking (`make tf-apply`/`tf-destroy` also require `CONFIRM=yes`).
+- **Subnets: no private subnets, no NAT.** Two public subnets (2 AZs) hold both the LB and the backends. Backends have public IPs for outbound only (dnf, GitHub, Docker Hub, Go proxy at boot); their SG allows only :9000 from the LB SG. VPC endpoints were not chosen because they cannot reach GitHub or Docker Hub.
+- **Deviation: SSM instead of SSH.** No port 22 anywhere and no key pair. Operator access is SSM Session Manager / Run Command; every instance role has `AmazonSSMManagedInstanceCore` for that. The LB's *application* permission is still only `ec2:DescribeInstances`.
+- **Deviation: no 443.** TLS is a non-goal (§6); the LB SG opens 80 to the internet.
+- **Metrics port** (9100: `/metrics`, `/debug/backends`, pprof) only from `my_ip_cidr` (a /32 variable). If the operator's IP changes, update the variable; never widen the rule.
+- **Images are built at boot.** User-data fetches the public repo at a pinned commit (`git_commit`, which must be pushed) and runs `docker build` for `lb` or `backend`. No registry; the cost is boot time (measured in RESULTS.md). A booting backend is discovered while `/healthz` is still refused, so it stays RECOVERING and unadmitted: it gets no traffic, panic mode included (§4.3, §4.4), and doesn't count toward the panic fraction. A temporary 2 GiB swapfile is used for the build on both roles and removed after it.
+- **LB config** is `deploy/aws/lb.yaml` from the same commit (a config test enforces that it equals the compose `lb.yaml` except for EC2 discovery). Added during implementation, pending review: the backends run with `BACKEND_ADMIN=false` (the `/admin/` fault toggles answer 404), because the public LB would otherwise let anyone mark them failing.
+- **Sizes.** LB t3.small (option A): load stays below LB CPU saturation, and the LB container has a 1536 MiB memory limit with `--restart unless-stopped`, so an overload OOM restarts the LB instead of starving the host. Load shedding stays a design note. Backends t3.micro. All t3 in `unlimited` credit mode; the credit balance is recorded around any load run. An optional vegeta instance (`enable_loadgen`, m7i-flex.large, same AZ as the LB) exists but is off; the AWS load test is skipped for now.
+- **Acceptance scripts** (`bench/aws/`): `spread.sh`, `replace.sh` (terminates one instance, `CONFIRM=yes`) and `rss.sh` (the M8.5 idle-RSS question, laptop-side load labelled as such). Each records `lb_requests_total` before and after, so requests from other clients (internet scanners) are counted separately.
+
 
 ### M10 — Docs and demo
 ARCHITECTURE.md with Mermaid diagrams (request flow, health state machine, AWS topology), README with quickstart, a 2-minute demo script.

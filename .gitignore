@@ -6,3 +6,9 @@ tla/states/
 .terraform/
 *.out
 bench/out/
+# Terraform (M9): variables hold the operator IP and email; plans can hold secrets.
+*.tfvars
+!*.tfvars.example
+*.tfplan
+crash.log
+crash.*.log

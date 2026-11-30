@@ -320,3 +320,37 @@ func TestShippedConfigsLoad(t *testing.T) {
 		})
 	}
 }
+
+// TestAWSConfigMatchesCompose: the M9 AWS config must differ from the compose
+// config only in membership (EC2 discovery instead of a static list), so the
+// AWS deployment runs the same proxy, health, retry and panic settings that
+// M4–M8.5 measured.
+func TestAWSConfigMatchesCompose(t *testing.T) {
+	compose, err := Load(filepath.Join("..", "..", "deploy", "docker", "lb", "lb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aws, err := Load(filepath.Join("..", "..", "deploy", "aws", "lb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Discovery{
+		Provider: ProviderEC2,
+		Interval: 10 * time.Second,
+		EC2:      EC2{Region: "us-east-2", Pool: "main", Port: 9000, Timeout: 5 * time.Second},
+	}
+	if !reflect.DeepEqual(aws.Discovery, want) {
+		t.Errorf("discovery = %+v, want %+v", aws.Discovery, want)
+	}
+	if len(aws.Backends) != 0 {
+		t.Errorf("backends = %v, want none (membership comes from EC2)", aws.Backends)
+	}
+	if aws.Health.PanicThreshold != 0.5 {
+		t.Errorf("health.panic_threshold = %v, want 0.5", aws.Health.PanicThreshold)
+	}
+	aws.Discovery = compose.Discovery
+	aws.Backends = compose.Backends
+	if !reflect.DeepEqual(compose, aws) {
+		t.Errorf("deploy/aws/lb.yaml differs from deploy/docker/lb/lb.yaml beyond discovery and backends:\n%+v\n%+v", compose, aws)
+	}
+}

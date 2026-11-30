@@ -2,7 +2,7 @@
 STATICCHECK_VERSION ?= v0.7.0
 VEGETA_VERSION ?= v12.12.0
 
-.PHONY: build test bench lint up down tla tla-full failover-test metrics-test discovery-test load-test soak-test tf-plan
+.PHONY: build test bench lint up down tla tla-full failover-test metrics-test discovery-test load-test soak-test tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy aws-spread aws-replace aws-rss
 
 build:
 	go build -o bin/ ./cmd/...
@@ -59,5 +59,50 @@ load-test:
 soak-test:
 	VEGETA_VERSION=$(VEGETA_VERSION) bench/soak.sh
 
-tf-plan:
-	@echo "make tf-plan: not implemented until M9" >&2; exit 1
+# M9: Terraform for deploy/terraform. Credentials come only from the AWS CLI
+# profile (never hard-coded); region is fixed to us-east-2 in the config.
+# Instances clone and build TF_VAR_git_commit from GitHub, so tf-plan requires
+# a clean tree whose HEAD is on origin.
+TF_DIR ?= deploy/terraform
+TF ?= terraform -chdir=$(TF_DIR)
+export AWS_PROFILE ?= lb-project
+export AWS_REGION := us-east-2
+export TF_VAR_git_commit ?= $(shell git rev-parse HEAD)
+
+tf-init:
+	$(TF) init -input=false
+
+tf-fmt:
+	$(TF) fmt -check -recursive -diff
+
+tf-validate: tf-init
+	$(TF) validate
+
+tf-plan: tf-fmt tf-validate
+	@if [ -n "$$(git status --porcelain)" ] && [ "$(ALLOW_DIRTY)" != 1 ]; then \
+		echo "tf-plan: working tree is dirty; instances build $(TF_VAR_git_commit) from GitHub, not your tree (ALLOW_DIRTY=1 to plan anyway)" >&2; exit 1; fi
+	@git fetch -q origin && git merge-base --is-ancestor $(TF_VAR_git_commit) origin/main || \
+		{ echo "tf-plan: commit $(TF_VAR_git_commit) is not on origin/main; push it first" >&2; exit 1; }
+	@aws sts get-caller-identity --query Arn --output text >/dev/null || \
+		{ echo "tf-plan: AWS credentials for profile $(AWS_PROFILE) missing or expired; run: aws login --profile $(AWS_PROFILE)" >&2; exit 1; }
+	$(TF) plan -input=false -out=m9.tfplan
+
+# Applies the saved plan from tf-plan. Never run without the owner's approval.
+tf-apply:
+	@[ "$(CONFIRM)" = yes ] || { echo "tf-apply: set CONFIRM=yes (apply needs explicit approval)" >&2; exit 1; }
+	$(TF) apply -input=false m9.tfplan
+
+tf-destroy:
+	@[ "$(CONFIRM)" = yes ] || { echo "tf-destroy: set CONFIRM=yes (destroy needs explicit approval)" >&2; exit 1; }
+	$(TF) destroy -input=false
+
+# M9 acceptance helpers (bench/aws/); they read Terraform outputs.
+aws-spread:
+	bench/aws/spread.sh
+
+# Terminates one backend instance (ASG replaces it). Ask first.
+aws-replace:
+	bench/aws/replace.sh
+
+aws-rss:
+	VEGETA_VERSION=$(VEGETA_VERSION) bench/aws/rss.sh

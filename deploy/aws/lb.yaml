@@ -1,0 +1,36 @@
+# LB config for the M9 AWS deployment (deploy/terraform). The LB instance's
+# user-data mounts this directory, from the cloned commit, at /etc/lb.
+# Identical to deploy/docker/lb/lb.yaml except for membership: backends come
+# from EC2 instances tagged lb-pool=main (the backend Auto Scaling group), at
+# their private IP on port 9000. A config test enforces that nothing else differs.
+listen: ":8080"
+metrics_listen: ":9100" # SG: reachable only from the operator's IP
+debug: false
+pprof: true # /debug/pprof/ on the metrics listener; used for the M9 RSS investigation
+proxy:
+  dial_timeout: 500ms
+  response_header_timeout: 5s
+  max_idle_conns_per_host: 100
+  shutdown_timeout: 10s
+routing:
+  selector: hashring
+  vnodes: 150
+session:
+  set_cookie: true
+health:
+  interval: 500ms
+  timeout: 300ms
+  jitter: 0.1
+  path: /healthz
+  panic_threshold: 0.5
+retry:
+  enabled: true
+  methods: [GET, HEAD, PUT, DELETE, OPTIONS]
+discovery:
+  provider: ec2
+  interval: 10s
+  ec2:
+    region: us-east-2
+    pool: main
+    port: 9000
+    timeout: 5s

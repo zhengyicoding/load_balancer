@@ -3,6 +3,10 @@
 // It echoes its ID and the session key it received, serves /healthz, and has
 // fault toggles under /admin/. It never sends X-Backend-ID; only the LB does,
 // in debug mode.
+//
+// BACKEND_ADMIN=false (or -admin=false) disables the fault toggles: /admin/
+// answers 404. The AWS deployment (M9) sets it, because there the backends are
+// reachable through a public LB and anyone could otherwise mark them failing.
 package main
 
 import (
@@ -26,6 +30,7 @@ const maxSlowMS = 60000
 func main() {
 	id := flag.String("id", os.Getenv("BACKEND_ID"), "backend ID (or BACKEND_ID)")
 	addr := flag.String("addr", envOr("BACKEND_ADDR", ":9000"), "listen address (or BACKEND_ADDR)")
+	admin := flag.Bool("admin", envOr("BACKEND_ADMIN", "true") != "false", "enable the /admin/ fault toggles (or BACKEND_ADMIN=false to disable)")
 	flag.Parse()
 	if *id == "" {
 		log.Fatal("backend: -id (or BACKEND_ID) is required")
@@ -34,10 +39,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	srv := &http.Server{Addr: *addr, Handler: newHandler(*id), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: *addr, Handler: newHandler(*id, *admin), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	log.Printf("backend %s listening on %s", *id, *addr)
+	log.Printf("backend %s listening on %s (admin=%v)", *id, *addr, *admin)
 
 	select {
 	case err := <-errc:
@@ -65,14 +70,19 @@ type backend struct {
 	slowMS atomic.Int64
 }
 
-// newHandler builds the backend's HTTP handler.
-func newHandler(id string) http.Handler {
+// newHandler builds the backend's HTTP handler. With admin false, every
+// /admin/ path answers 404 instead of reaching a fault toggle (or the echo).
+func newHandler(id string, admin bool) http.Handler {
 	b := &backend{id: id}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", b.slowed(b.healthz))
-	mux.HandleFunc("/admin/fail", postOnly(b.fail))
-	mux.HandleFunc("/admin/slow", postOnly(b.slow))
-	mux.HandleFunc("/admin/recover", postOnly(b.recover))
+	if admin {
+		mux.HandleFunc("/admin/fail", postOnly(b.fail))
+		mux.HandleFunc("/admin/slow", postOnly(b.slow))
+		mux.HandleFunc("/admin/recover", postOnly(b.recover))
+	} else {
+		mux.Handle("/admin/", http.NotFoundHandler())
+	}
 	mux.HandleFunc("/", b.slowed(b.echo))
 	return mux
 }

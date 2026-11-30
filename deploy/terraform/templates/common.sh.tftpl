@@ -1,0 +1,38 @@
+# Shared boot steps (included by the role scripts). Every step is logged with a
+# UTC millisecond timestamp to ${boot_log}, so boot time can be broken down.
+exec > >(tee -a ${boot_log}) 2>&1
+
+step() { echo "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ) step=$1"; }
+fail() { step "FAILED:$1"; exit 1; }
+trap 'fail "line $LINENO"' ERR
+
+step start
+dnf install -y -q docker git
+systemctl enable --now docker
+step docker-ready
+
+# Temporary swap for the build only (the Go compile can exceed the instance's
+# RAM); removed right after so it cannot affect the running service.
+fallocate -l 2G /swapfile-build
+chmod 600 /swapfile-build
+mkswap -q /swapfile-build
+swapon /swapfile-build
+step swap-on
+
+# Fetch exactly the pinned commit (GitHub allows fetching a commit by hash).
+mkdir -p /opt/lb
+cd /opt/lb
+git init -q
+git remote add origin '${repo_url}'
+git fetch -q --depth 1 origin '${git_commit}'
+git checkout -q --detach FETCH_HEAD
+[ "$(git rev-parse HEAD)" = '${git_commit}' ] || fail "checked out $(git rev-parse HEAD), want ${git_commit}"
+step "cloned commit=${git_commit}"
+
+build_image() { # $1 = cmd (lb|backend)
+  docker build --build-arg "CMD=$1" -t "$1:${git_commit}" -f deploy/docker/Dockerfile .
+  step "built image=$1:${git_commit}"
+  swapoff /swapfile-build
+  rm -f /swapfile-build
+  step swap-off
+}

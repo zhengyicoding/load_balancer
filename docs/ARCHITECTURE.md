@@ -325,3 +325,48 @@ Measured numbers live only in `docs/RESULTS.md`.
 - Growth below 5% of the level per half run can't be flagged; the verdict states that limit. It is stated "at 5k rps": a plateau there does not rule out growth at higher concurrency (at 10k the goroutine and fd counts were far higher).
 
 Measured numbers live only in `docs/RESULTS.md`.
+
+## AWS deployment (M9)
+
+`deploy/terraform` deploys one LB instance and an auto-scaling backend pool in us-east-2. Decisions and spec deviations are listed in SPEC.md M9.
+
+```mermaid
+flowchart LR
+    U[internet] -- ":80" --> LB
+    OP[operator IP /32] -- ":9100 metrics, /debug/backends" --> LB
+    OP -. "SSM Session Manager / Run Command (no SSH)" .-> LB
+    subgraph VPC["VPC 10.20.0.0/16, us-east-2 (no NAT)"]
+      subgraph A["public subnet, AZ a"]
+        LB["LB t3.small<br/>docker: lb, 80→8080, 9100<br/>role: ec2:DescribeInstances + SSM core"]
+        B1["backend t3.micro :9000"]
+      end
+      subgraph B["public subnet, AZ b"]
+        B2["backend t3.micro :9000"]
+      end
+      ASG["ASG min 2 / max 6<br/>target tracking CPU 60%<br/>tag lb-pool=main"] --> B1
+      ASG --> B2
+    end
+    LB -- ":9000 (backend SG: from LB SG only)" --> B1
+    LB -- ":9000" --> B2
+    LB -- "DescribeInstances every 10 s<br/>tag:lb-pool=main, running" --> EC2API[(EC2 API)]
+```
+
+**Security groups.**
+
+| SG | Inbound | Outbound |
+|---|---|---|
+| LB | 80 from 0.0.0.0/0; 9100 from `my_ip_cidr` | all |
+| backend | 9000 from the LB SG | all (boot downloads, SSM) |
+| loadgen (only with `enable_loadgen`) | none | all |
+
+No SG opens 22 or 443. Backends have public IPs but accept nothing from the internet.
+
+**Boot flow (user-data, every step logged with a UTC ms timestamp to `/var/log/{lb,backend}-boot.log`).** Install docker and git; turn on a temporary 2 GiB swapfile; fetch the repo at `git_commit` (shallow fetch by hash, verified with `git rev-parse`); `docker build -f deploy/docker/Dockerfile --build-arg CMD=lb|backend`; remove the swapfile; `docker run --restart unless-stopped`. The LB mounts `deploy/aws/` from that commit at `/etc/lb` and runs with a 1536 MiB container memory limit. The backend gets `BACKEND_ID` = its instance ID from IMDSv2, the same ID EC2 discovery uses, and `BACKEND_ADMIN=false`. Instances require IMDSv2. The LB's hop limit is 2 because its container sits one network hop behind the host, and the SDK reads the role's credentials from IMDS.
+
+**Booting backends and panic mode.** An ASG instance is `running` and tagged long before its container is up. EC2 discovery adds it within one 10 s sweep as RECOVERING, and its probes are refused until the build finishes. It is never admitted until 3 probes pass, so routing never uses it, panic mode included. It does not count in the panic denominator (admitted only), so a pool that is mostly booting cannot trigger panic. The ASG uses EC2 status checks only (application health is the LB's job), and `default_instance_warmup` (360 s) keeps the build's CPU spike out of target tracking.
+
+**Replacing a terminated backend.** The LB marks the instance DOWN within the usual probe and passive-failure window. The next discovery sweep that no longer lists it (state ≠ running) removes it. The ASG sees the instance terminated, drops below desired capacity and launches a replacement, which follows the boot flow above. `bench/aws/replace.sh` records each step on one clock (the laptop's) from `/debug/backends`, next to the ASG activity times and the LB log.
+
+**Load shedding** is still not implemented (see "Panic mode (M8.5)"). On the t3.small the LB container's memory limit bounds the damage of an overload (an OOM restarts the LB instead of exhausting the host), and runs stay below CPU saturation.
+
+Measured numbers live only in `docs/RESULTS.md`.

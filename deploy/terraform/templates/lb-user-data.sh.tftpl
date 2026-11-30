@@ -1,0 +1,15 @@
+#!/bin/bash
+# LB instance boot (M9). Builds the LB image from the pinned commit and runs it
+# with deploy/aws/lb.yaml from that same commit (EC2 discovery, lb-pool=main).
+set -Eeuo pipefail
+${common}
+
+build_image lb
+docker run -d --name lb \
+  --restart unless-stopped \
+  --memory '${lb_container_memory}' --memory-swap '${lb_container_memory}' \
+  --log-opt max-size=100m --log-opt max-file=3 \
+  -p 80:8080 -p 9100:9100 \
+  -v /opt/lb/deploy/aws:/etc/lb:ro \
+  'lb:${git_commit}' -config /etc/lb/lb.yaml
+step started

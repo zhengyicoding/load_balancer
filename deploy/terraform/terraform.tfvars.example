@@ -1,0 +1,9 @@
+# Copy to terraform.tfvars (gitignored) and fill in. git_commit defaults to
+# HEAD in `make tf-plan` (TF_VAR_git_commit), so it need not be set here.
+my_ip_cidr   = "203.0.113.7/32" # curl -s https://checkip.amazonaws.com; update if it changes, never widen
+budget_email = "you@example.com"
+
+# Optional overrides
+# lb_instance_type = "t3.small"
+# enable_loadgen   = false
+# scaling_enabled  = true

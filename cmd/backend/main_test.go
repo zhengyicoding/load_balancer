@@ -57,7 +57,7 @@ func TestSessionKey(t *testing.T) {
 }
 
 func TestEchoAndHealthz(t *testing.T) {
-	h := newHandler("be-7")
+	h := newHandler("be-7", true)
 	tests := []struct {
 		name     string
 		target   string
@@ -94,7 +94,7 @@ func TestEchoAndHealthz(t *testing.T) {
 }
 
 func TestAdminFailRecover(t *testing.T) {
-	h := newHandler("x")
+	h := newHandler("x", true)
 	steps := []struct {
 		name     string
 		method   string
@@ -116,7 +116,7 @@ func TestAdminFailRecover(t *testing.T) {
 }
 
 func TestAdminMethodAndValidation(t *testing.T) {
-	h := newHandler("x")
+	h := newHandler("x", true)
 	tests := []struct {
 		name     string
 		method   string
@@ -143,7 +143,7 @@ func TestAdminMethodAndValidation(t *testing.T) {
 }
 
 func TestSlowDelaysAndRecoverClears(t *testing.T) {
-	h := newHandler("x")
+	h := newHandler("x", true)
 	if c := do(h, "POST", "/admin/slow?ms=150", nil).Code; c != 204 {
 		t.Fatalf("slow = %d", c)
 	}
@@ -159,5 +159,31 @@ func TestSlowDelaysAndRecoverClears(t *testing.T) {
 	do(h, "GET", "/", nil)
 	if d := time.Since(start); d > 100*time.Millisecond {
 		t.Errorf("after recover took %v, want fast", d)
+	}
+}
+
+// TestAdminDisabled: with admin off (the AWS deployment), no /admin/ path
+// reaches a fault toggle or the echo, and health stays unaffected.
+func TestAdminDisabled(t *testing.T) {
+	h := newHandler("x", false)
+	tests := []struct {
+		name     string
+		method   string
+		target   string
+		wantCode int
+	}{
+		{"fail", "POST", "/admin/fail", 404},
+		{"slow", "POST", "/admin/slow?ms=1000", 404},
+		{"recover", "POST", "/admin/recover", 404},
+		{"admin root", "GET", "/admin/", 404},
+		{"healthz still ok", "GET", "/healthz", 200},
+		{"echo still ok", "GET", "/", 200},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := do(h, tt.method, tt.target, nil).Code; got != tt.wantCode {
+				t.Errorf("%s %s: code = %d, want %d", tt.method, tt.target, got, tt.wantCode)
+			}
+		})
 	}
 }
