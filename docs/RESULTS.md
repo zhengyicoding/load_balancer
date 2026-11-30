@@ -1585,3 +1585,7 @@ Load phase (vegeta): 18000 requests at 100.01/s, 100% success (all 200), latency
 - Never quote the replacement time as the LB's failover time: about 112 s of it is the ASG's detection and about 2 minutes is the boot-time build.
 - The boot times are build-at-boot numbers on these instance types: about 2 min for a backend, about 22 min for the t3.small LB (memory-bound compile).
 - The rss result is "no growth at 100 rps (laptop-side, over the internet)". It does not answer the M8.5 idle-RSS question.
+
+### Teardown
+
+`CONFIRM=yes make tf-destroy` at 2026-11-30T06:07:55Z → 06:09:08Z: `Destroy complete! Resources: 26 destroyed.` Afterwards, read-only calls in us-east-2 at 06:09:17Z found no non-terminated instances (the 7 M9 instances all `terminated`), no EBS volumes, no network interfaces, no Elastic IPs, no launch templates, no ASGs, no budgets, no non-default security groups, only the default VPC (`172.31.0.0/16`), no `lb-m9*` IAM roles or instance profiles, and an empty Terraform state. One thing remains: the `AWSServiceRoleForAutoScaling` service-linked role, which AWS created at 05:05:45 for the first ASG. Terraform does not manage it, and it costs nothing.

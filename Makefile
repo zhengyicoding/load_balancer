@@ -99,7 +99,7 @@ tf-apply:
 
 tf-destroy:
 	@[ "$(CONFIRM)" = yes ] || { echo "tf-destroy: set CONFIRM=yes (destroy needs explicit approval)" >&2; exit 1; }
-	$(TF) destroy -input=false
+	$(TF) destroy -input=false -auto-approve
 
 # M9 acceptance helpers (bench/aws/); they read Terraform outputs.
 aws-spread:
