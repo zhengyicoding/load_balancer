@@ -18,6 +18,9 @@
 # TLA_FULL=1 (make tla-full, slow: each is a full 3 x 3 safety search) also
 # checks that retry-off and each safety mutation violate nothing else.
 #
+# TLA_DEMO=1 (make tla-demo, about a second) runs only step 3, the retry-off
+# model, and prints TLC's counterexample. It keeps the logs of earlier runs.
+#
 # Every run's wall time is printed, and a summary with the total at the end.
 #
 # Any other outcome fails the target. tla2tools.jar is downloaded once to
@@ -31,6 +34,7 @@ TLA2TOOLS_VERSION=${TLA2TOOLS_VERSION:-v1.7.4}
 TLA2TOOLS_SHA256=${TLA2TOOLS_SHA256:-936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88}
 TLC_WORKERS=${TLC_WORKERS:-auto}
 TLA_FULL=${TLA_FULL:-0}
+TLA_DEMO=${TLA_DEMO:-0}
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -61,7 +65,11 @@ if [ ! -f "$jar" ] || [ "$(sha "$jar")" != "$TLA2TOOLS_SHA256" ]; then
     mv "$tmp" "$jar"
 fi
 
-rm -rf "$out"
+if [ "$TLA_DEMO" = 1 ]; then
+    rm -f "$out/times"
+else
+    rm -rf "$out"
+fi
 mkdir -p "$out/cfg" "$out/log"
 
 # --- helpers ------------------------------------------------------------
@@ -157,6 +165,38 @@ safety="AffinityHolds NeverRouteToDown NeverCompleteOnDead RetryCoversDialFailur
 invariants="TypeOK RoutableAdmitted AdmittedImpliesUp"
 without() { local x out=""; for x in $safety; do [ "$x" = "$1" ] || out="$out $x"; done; echo "$out"; }
 
+# check_buggy: step 3, the retry-off model (LoadBalancerBuggy.cfg) must be
+# caught violating RetryCoversDialFailure.
+check_buggy() {
+    echo "== LoadBalancerBuggy.cfg (retry off)"
+    tlc buggy LoadBalancerBuggy.cfg 1
+    expect_violation buggy RetryCoversDialFailure
+    # The counterexample must be a first-attempt dial error of a retryable
+    # request: the last step takes a "dial" slot with att 1, rt TRUE to None,
+    # answering 502.
+    log=$out/log/buggy.log
+    pre=$(grep -E '^/\\ inflight = ' "$log" | tail -2 | head -1)
+    post=$(grep -E '^/\\ inflight = ' "$log" | tail -1)
+    last_rsp=$(grep -E '^/\\ rsp = ' "$log" | tail -1)
+    for frag in 'att |-> 1' 'rt |-> TRUE' 'ph |-> "dial"'; do
+        [[ "$pre" == *"$frag"* ]] || die "buggy: counterexample's request is not a first-attempt retryable dial ($pre)"
+    done
+    [ "$post" = '/\ inflight = <<None>>' ] && [ "$last_rsp" = '/\ rsp = "502"' ] ||
+        die "buggy: counterexample does not end in a 502 dial-error answer ($post, $last_rsp)"
+    echo "   OK: RetryCoversDialFailure violated by a first-attempt dial error -> 502. $(stats buggy)"
+    echo "      before: ${pre#/\\ }"
+    echo "      after:  ${post#/\\ }, ${last_rsp#/\\ }"
+}
+
+# --- make tla-demo: retry off only, with the counterexample --------------
+if [ "$TLA_DEMO" = 1 ]; then
+    check_buggy
+    echo "== TLC's counterexample (tla/states/log/buggy.log)"
+    awk '/^Error: /{p=1} /states generated/{p=0} p' "$out/log/buggy.log"
+    echo "make tla-demo: retry off is caught by TLC (RetryCoversDialFailure)"
+    exit 0
+fi
+
 t_start=$SECONDS
 
 # --- 1. correct model, safety -------------------------------------------
@@ -186,24 +226,7 @@ expect_ok liveness-requests
 echo "   OK: no error. $(stats liveness-requests)"
 
 # --- 3. retry off -------------------------------------------------------
-echo "== LoadBalancerBuggy.cfg (retry off)"
-tlc buggy LoadBalancerBuggy.cfg 1
-expect_violation buggy RetryCoversDialFailure
-# The counterexample must be a first-attempt dial error of a retryable
-# request: the last step takes a "dial" slot with att 1, rt TRUE to None,
-# answering 502.
-log=$out/log/buggy.log
-pre=$(grep -E '^/\\ inflight = ' "$log" | tail -2 | head -1)
-post=$(grep -E '^/\\ inflight = ' "$log" | tail -1)
-last_rsp=$(grep -E '^/\\ rsp = ' "$log" | tail -1)
-for frag in 'att |-> 1' 'rt |-> TRUE' 'ph |-> "dial"'; do
-    [[ "$pre" == *"$frag"* ]] || die "buggy: counterexample's request is not a first-attempt retryable dial ($pre)"
-done
-[ "$post" = '/\ inflight = <<None>>' ] && [ "$last_rsp" = '/\ rsp = "502"' ] ||
-    die "buggy: counterexample does not end in a 502 dial-error answer ($post, $last_rsp)"
-echo "   OK: RetryCoversDialFailure violated by a first-attempt dial error -> 502. $(stats buggy)"
-echo "      before: ${pre#/\\ }"
-echo "      after:  ${post#/\\ }, ${last_rsp#/\\ }"
+check_buggy
 if [ "$TLA_FULL" = 1 ]; then
     tlc buggy-others "$(gencfg buggy-others none FALSE "$invariants" "$(without RetryCoversDialFailure)")" "$TLC_WORKERS"
     expect_ok buggy-others

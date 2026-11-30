@@ -1,10 +1,49 @@
 # Architecture
 
-The full write-up (request flow, health state machine, AWS topology) comes in M10. The TLA+ framing is in "TLA+ model (M7)" below.
+How the load balancer is built, milestone by milestone. The three overview diagrams are [request flow](#request-flow) (below), [health state machine and panic mode](#health-checking-and-failover-m4) (M4, M8.5) and [AWS topology](#aws-deployment-m9) (M9). The "never routes to a failed server" framing is in [TLA+ model (M7)](#tla-model-m7). Measured numbers live only in [RESULTS.md](RESULTS.md).
+
+## Request flow
+
+```
+client ──► LB (:8080) ──► hash ring lookup ──► backend_i (:9000)
+              ├── health checker (active probes + passive errors)
+              ├── discovery (static YAML hot-reload / EC2 tags)
+              └── /metrics, /debug/backends (:9100) ──► Prometheus
+```
+
+The request path reads one immutable `pool.Snapshot` (backends, per-backend handlers, ring, health, panic flag) through an `atomic.Pointer` and takes no locks. Only `health.Checker` builds and stores snapshots.
+
+```mermaid
+flowchart TD
+    C([client request]) --> K["sessionKey: LB_SESSION cookie, else X-Session-ID,<br/>else new LB_SESSION cookie (client IP if set_cookie: false)"]
+    K --> L["snap := pool.Load()"]
+    L --> S{"Selector.Select(snap, key)<br/>timed by lb_routing_decision_seconds"}
+    S -- "nothing selectable" --> E503["503 no backend available"]
+    S -- "ring owner, or next selectable owner clockwise" --> A1["attempt 1: that backend's ReverseProxy<br/>(one shared http.Transport)"]
+    A1 -- "response" --> OK["ModifyResponse: response to the client<br/>(a 502/503/504 also counts as a passive failure)"]
+    A1 -- "error on an established connection<br/>(reset, EOF, header timeout)" --> E502a["502, passive failure, never retried"]
+    A1 -- "dial error<br/>(refused, dial timeout, DNS)" --> R{"retryable? retry.enabled,<br/>method in retry.methods,<br/>ContentLength == 0"}
+    R -- "no" --> E502b["502, passive failure"]
+    R -- "yes (passive failure reported)" --> RL["snap = pool.Load() again<br/>Selector.Retry(snap, key, failed)"]
+    RL -- "next routable owner clockwise, not the failed one<br/>(panic with none routable: next admitted)" --> A2["attempt 2, never retried"]
+    RL -- "none" --> E502c["502"]
+    A2 --> OUT["response, or 502 on error"]
+    OK -.-> HC
+    E502a -.-> HC
+    E502b -.-> HC
+    RL -.-> HC
+    HC["health.Checker (single writer):<br/>probes, passive reports, discovery"] -- "Store(new snapshot)" --> P[("pool snapshot<br/>atomic.Pointer")]
+    P -.-> L
+```
+
+- **Selectable** is decided per snapshot: routable (UP or SUSPECT), or in panic mode every admitted backend ([Panic mode (M8.5)](#panic-mode-m85)).
+- **Passive failures** go to the checker through a non-blocking send (`ReportFailure`), so a slow checker never blocks a request. A client that hangs up is not a failure (`499`).
+- `lb_requests_total` is recorded exactly once per request, at the step that wrote the response ([Metrics (M5)](#metrics-m5)).
+- The retry is driven by the `attemptWriter` the handler passes to the ReverseProxy, not by a context value ([Retry](#health-checking-and-failover-m4)).
 
 ## Consistent hashing and session affinity (M3)
 
-**Ring (`internal/hashring`).** Each backend gets `routing.vnodes` points (default 150). A point is `xxhash(id + "\x00" + decimal(i))`. The points are stored in a sorted `[]uint64`, alongside parallel `owners` and `next` slices. A lookup is a binary search for the first point at or after `xxhash(key)`, wrapping to the start past the largest point. Points depend only on backend IDs, so the same membership always produces the same ring, regardless of config order. If two points have the same hash, the point of the lexicographically smallest ID is kept. `Next(p)` gives the next position clockwise with a different owner in O(1). M4 will use it to skip unhealthy backends and to retry.
+**Ring (`internal/hashring`).** Each backend gets `routing.vnodes` points (default 150). A point is `xxhash(id + "\x00" + decimal(i))`. The points are stored in a sorted `[]uint64`, alongside parallel `owners` and `next` slices. A lookup is a binary search for the first point at or after `xxhash(key)`, wrapping to the start past the largest point. Points depend only on backend IDs, so the same membership always produces the same ring, regardless of config order. If two points have the same hash, the point of the lexicographically smallest ID is kept. `Next(p)` gives the next position clockwise with a different owner in O(1). Selection uses it to skip unusable backends, and retry uses it to find the next backend (M4).
 
 **Where the ring lives.** `pool.Snapshot` has a `Ring` field typed as a small interface declared in `pool` (`Lookup`, `Owner`, `Next`, `Len`). That keeps `pool` stdlib-only. `proxy.NewSnapshot` builds the ring together with the per-backend handlers before the snapshot is stored. The request path only reads it. A health-only snapshot swap (M4) reuses the same ring. A membership change (M6) builds a new one.
 
@@ -23,20 +62,42 @@ Cookie scanning, the header lookup, IP extraction and the ring lookup don't allo
 
 ## Health checking and failover (M4)
 
-**States (`pool.State`, transitions in `internal/health/state.go`).** Each backend is UP, SUSPECT, DOWN or RECOVERING. **UP and SUSPECT are routable. DOWN and RECOVERING are not.** SUSPECT means "unconfirmed", so it keeps serving. That avoids moving sessions on a single blip, and the dial-error retry covers idempotent requests during the confirmation window. The TLA+ model (M7) uses the same states, and its `NeverRouteToDown` invariant says a request is only dispatched to a backend whose view is UP or SUSPECT.
+**States (`pool.State`, transitions in `internal/health/state.go`).** Each backend is UP, SUSPECT, DOWN or RECOVERING. **UP and SUSPECT are routable. DOWN and RECOVERING are not.** SUSPECT means "unconfirmed", so it keeps serving. That avoids moving sessions on a single blip, and the dial-error retry covers idempotent requests during the confirmation window. The TLA+ model (M7) uses the same states, and its `NeverRouteToDown` invariant says a request is only dispatched to a backend whose view is UP or SUSPECT, **outside panic mode** (M8.5: in panic, only to an admitted backend).
+
+The diagram is `health.Step`, edge for edge, plus admission (M8.5). A backend's tracker starts in UP (static backends) or RECOVERING (added by discovery, or the same ID with a new address, which gets a new tracker). **Admitted** is set the first time the tracker reaches UP and kept through DOWN, so a static backend starts admitted and a discovered one is admitted on its first UP.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> UP: static backend
-    [*] --> RECOVERING: discovered backend (M6)
-    UP --> SUSPECT: probe fail / passive fail
+    direction LR
+    [*] --> UP: static backend, admitted
+    [*] --> RECOVERING: added or re-addressed, not admitted
+    UP --> SUSPECT: probe fail, or passive fail
     SUSPECT --> UP: probe OK
-    SUSPECT --> DOWN: 2nd consecutive probe fail / 3 passive in 5 s
-    UP --> DOWN: 3 passive in 5 s
+    SUSPECT --> DOWN: 2nd consecutive probe fail, or 3rd passive fail within 5 s
+    UP --> DOWN: 3rd passive fail within 5 s
     DOWN --> RECOVERING: probe OK
-    RECOVERING --> UP: 3rd consecutive probe OK
+    RECOVERING --> UP: 3rd consecutive probe OK, sets admitted
     RECOVERING --> DOWN: probe fail
+    note right of UP
+        routable: UP and SUSPECT
+        not routable: DOWN and RECOVERING
+        passive fails are ignored in DOWN and RECOVERING
+        entering DOWN clears every counter, keeps admitted
+    end note
 ```
+
+**Panic mode on top of the states (M8.5).** Panic is a property of the whole snapshot, not a per-backend state. The checker computes it every time it publishes health (`Snapshot.WithHealthAdmitted`, `pool.PanicMode`), and the request path only reads the result:
+
+```mermaid
+flowchart LR
+    H["checker publishes states + admitted flags"] --> Q{"admitted > 0 and<br/>routable × 10000 < threshold_bp × admitted?"}
+    Q -- "no" --> N["normal: selectable = routable (UP, SUSPECT)"]
+    Q -- "yes" --> PM["panic: selectable = every admitted backend, any state<br/>retry: next routable, else next admitted"]
+    N -- "none routable (e.g. cold start, nothing admitted)" --> E["fast 503"]
+    PM -. "log line + lb_panic_mode, on each edge" .-> M["metrics"]
+```
+
+Exactly at the threshold is not panic (default 0.5, so 1 of 2 routable is normal). Zero routable with at least one admitted backend is panic. A backend that has never been UP is never selected, panic included. Details are in [Panic mode (M8.5)](#panic-mode-m85).
 
 | State | Probe OK | Probe fail | Passive fail |
 |---|---|---|---|
@@ -62,7 +123,7 @@ stateDiagram-v2
   1. Only the writer changes the view, so a dropped event can delay a transition but never cause routing to DOWN.
   2. Probes still drive a dead backend to DOWN.
   3. A full channel means far more than 3 failures are already queued.
-- When a state changes, the writer stores `cur.WithHealth(states)`. That is a new snapshot sharing the same `Backends` slice (and so the same per-backend handlers) and the same `Ring` pointer. A change only to counters doesn't swap anything. `/debug/backends` on the metrics listener serves the published states as JSON.
+- When a state changes, the writer stores `cur.WithHealthAdmitted(states, admitted)` (M8.5; M4 had `WithHealth`). That is a new snapshot sharing the same `Backends` slice (and so the same per-backend handlers) and the same `Ring` pointer. A change only to counters doesn't swap anything. `/debug/backends` on the metrics listener serves the published states as JSON.
 
 **Selection.**
 - `HashRing.Select` starts at the key's point and walks `Ring.Next` (next distinct owner clockwise) until it finds a *selectable* owner: routable, or in panic mode (M8.5, below) any admitted backend. The walk is bounded by `Ring.Len()`, and if `NumSelectable() == 0` it returns 503 immediately.
@@ -72,7 +133,7 @@ stateDiagram-v2
 **Retry (once, dial-phase errors only).**
 - `Handler.ServeHTTP` passes the backend's `ReverseProxy` a pooled `attemptWriter`, a ResponseWriter wrapper with `Unwrap()` so `http.ResponseController` still works.
 - When the error is a dial error and the request is retryable, the per-backend `ErrorHandler` sets a flag on that wrapper instead of writing a 502.
-- `ServeHTTP` then reloads the snapshot and calls `Selector.Retry(snap, key, failedID)`, which returns the next routable backend clockwise other than the failed one. That is the same backend the key moves to once the failed one is DOWN. The second attempt is never retryable.
+- `ServeHTTP` then reloads the snapshot and calls `Selector.Retry(snap, key, failedID)`, which returns the next routable backend clockwise other than the failed one. That is the same backend the key moves to once the failed one is DOWN. In panic mode with no other routable backend, it falls back to the next admitted one (M8.5). The second attempt is never retryable.
 - No `context.WithValue` is used.
 
 Why nothing was sent:
@@ -168,7 +229,7 @@ flowchart LR
     S[static: lb.yaml every 2 s] -- "[]config.Backend" --> C
     E[ec2: DescribeInstances every 10 s] -- "[]config.Backend" --> C
     C[health.Checker.Run<br/>single writer] -- Build = proxy.NewSnapshot --> N[new ring + handlers]
-    C -- "WithHealth(h), then Store" --> P[(pool snapshot)]
+    C -- "WithHealthAdmitted(h, adm), then Store" --> P[(pool snapshot)]
     C -- after Store --> M[metrics: ForgetBackend / SetState]
     C -- start / stop --> PR[per-backend probers]
 ```
@@ -177,11 +238,11 @@ flowchart LR
 1. `discovery.Diff(current, desired)` compares by ID and ignores order. It returns added, removed and changed (same ID, different addr). If all three are empty, nothing happens. No build and no store, so the snapshot pointer is unchanged.
 2. `Build(desired)` (`proxy.NewSnapshot`) makes the new ring and per-backend handlers. If it fails, the current snapshot stays, the error is logged and counted (`reason="build"`).
 3. Health is set **before** the store. Unchanged backends keep their whole tracker (state, probe counters, passive window), so a SUSPECT backend with one failed probe still goes DOWN on the next failure. Added backends start RECOVERING. `NewSnapshot`'s all-UP health is never published, so a new backend is never routable before it passes 3 probes.
-4. One `Store(built.WithHealth(h))`.
+4. One `Store(built.WithHealthAdmitted(h, adm))`.
 5. Probers: removed and changed backends' probers are cancelled. Added and changed backends get a new prober with a new generation number, and **its first probe runs immediately** instead of after a jittered interval. Probe results carry the generation, and the writer drops results from an old generation, so an in-flight probe of an old address can never count toward the new one.
 6. After the store: `OnRemove` → `metrics.ForgetBackend` for removed IDs (the M5 contract), `OnAdd` → `SetState(RECOVERING)` for added and changed IDs, `OnMembership` → the change counter and backend gauge.
 
-**Ring reuse.** Health-only swaps (`Checker.publish`) still use `WithHealth`, which keeps the same `Backends` slice and `Ring` pointer. Only `applyMembership` builds a ring. Tests check both.
+**Ring reuse.** Health-only swaps (`Checker.publish`) use `WithHealthAdmitted`, which keeps the same `Backends` slice and `Ring` pointer. Only `applyMembership` builds a ring. Tests check both.
 
 **Same ID, new address: a new backend for health, the same series for metrics.** The old health belief describes a different host, so carrying UP over could route traffic to an address nobody has probed. The backend therefore restarts as RECOVERING with a new prober, like an add. Its metric series are **not** forgotten: `ForBackend(id)` returns handles to the same series, and the new handler already holds them. Calling `ForgetBackend` after the store would delete exactly the series the new handler writes to, and its counts would stop being exported. Only the state gauges are reset. No transition is counted, because UP → RECOVERING is not an edge of the state machine.
 
@@ -253,7 +314,9 @@ Measured numbers live only in `docs/RESULTS.md`.
 - (M8.5) Invariants `RoutableAdmitted` (every routable backend is admitted) and `AdmittedImpliesUp` (`adm[b] ⇒ upSinceAddr[b]`). `upSinceAddr` is a ghost with the same meaning as `adm` but its own update lines. `NeverRouteToUnadmitted` is stated over `adm`, so a model that forgot to clear `adm` on `Readdress` would still satisfy it; the ghost is what catches that (`keepadm`). In the correct model the ghost always equals `adm`, so it adds no states.
 - Liveness, under weak fairness for the probers and the request phases (ticker loops with timeouts; `dial_timeout` / `response_header_timeout`), none for the environment: `CrashDetected` (a crashed backend is eventually DOWN, unless it comes back first) and `RequestsAnswered`.
 
-**Why liveness runs on small models (M8.5).** Liveness on the full 3 × 3 model did not finish in M7: TLC's first periodic liveness check of the 30.8M-node behaviour graph (states × property tableau) ran for over 40 minutes without a result. M7 ran it on 3 backends × 1 session instead (25m35s), and M8.5's extra variables would have made that longer. Each liveness property now runs on the smallest model that is sound for it, with `-lncheck final` (one check on the complete graph):
+#### Why liveness runs on small models (M8.5)
+
+Liveness on the full 3 × 3 model did not finish in M7: TLC's first periodic liveness check of the 30.8M-node behaviour graph (states × property tableau) ran for over 40 minutes without a result. M7 ran it on 3 backends × 1 session instead (25m35s), and M8.5's extra variables would have made that longer. Each liveness property now runs on the smallest model that is sound for it, with `-lncheck final` (one check on the complete graph):
 - **`CrashDetected` on 1 backend with no requests** (`LoadBalancerLivenessCrash.cfg`: `MCBackends1`, no sessions, `MaxInflight = 0`).
 - **`RequestsAnswered` on 2 backends × 1 session** (`LoadBalancerLivenessRequests.cfg`).
 
@@ -332,23 +395,24 @@ Measured numbers live only in `docs/RESULTS.md`.
 
 ```mermaid
 flowchart LR
-    U[internet] -- ":80" --> LB
-    OP[operator IP /32] -- ":9100 metrics, /debug/backends" --> LB
-    OP -. "SSM Session Manager / Run Command (no SSH)" .-> LB
-    subgraph VPC["VPC 10.20.0.0/16, us-east-2 (no NAT)"]
-      subgraph A["public subnet, AZ a"]
-        LB["LB t3.small<br/>docker: lb, 80→8080, 9100<br/>role: ec2:DescribeInstances + SSM core"]
-        B1["backend t3.micro :9000"]
+    U[internet clients] -- ":80" --> LB
+    OP[operator IP /32] -- ":9100 /metrics, /debug/backends" --> LB
+    OP -. "SSM Session Manager / Run Command (no SSH, no key pair)" .-> LB
+    subgraph VPC["VPC 10.20.0.0/16, us-east-2, internet gateway, no NAT"]
+      subgraph A["public subnet 10.20.0.0/24, AZ a"]
+        LB["LB t3.small<br/>container lb: 80→8080, 9100, memory 1536m<br/>role: ec2:DescribeInstances + SSM core"]
+        B1["backend t3.micro :9000<br/>role: SSM core only"]
       end
-      subgraph B["public subnet, AZ b"]
+      subgraph B["public subnet 10.20.1.0/24, AZ b"]
         B2["backend t3.micro :9000"]
       end
-      ASG["ASG min 2 / max 6<br/>target tracking CPU 60%<br/>tag lb-pool=main"] --> B1
-      ASG --> B2
+      ASG["ASG lb-m9-backend, both subnets<br/>min 2 / max 6, target tracking CPU 60%<br/>warmup 360 s, tag lb-pool=main"] -.-> B1
+      ASG -.-> B2
     end
-    LB -- ":9000 (backend SG: from LB SG only)" --> B1
+    LB -- ":9000 (backend SG: from the LB SG only)" --> B1
     LB -- ":9000" --> B2
-    LB -- "DescribeInstances every 10 s<br/>tag:lb-pool=main, running" --> EC2API[(EC2 API)]
+    LB -- "DescribeInstances every 10 s<br/>tag:lb-pool=main, state running" --> EC2API[(EC2 API)]
+    BUD["AWS Budget alarm, $10/month"]
 ```
 
 **Security groups.**

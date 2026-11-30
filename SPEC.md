@@ -112,7 +112,7 @@ Hot path rules: no locks, no allocations beyond what `net/http` needs. The pool 
 - **Panic threshold (M8.5):** `health.panic_threshold` (default 0.5, 0 disables). A backend is *admitted* once it has been UP since it was added (static backends start admitted; a discovered or re-addressed backend earns it on its first UP). When fewer than the threshold's share of the admitted backends are routable, including zero, the LB routes by the ring over every admitted backend, ignoring health, as Envoy's panic mode does; a retry in panic prefers a routable backend. With no admitted backend (a cold start) the LB answers 503. Entering and leaving panic are logged.
 
 ### 4.4 Discovery
-- `static`: YAML list of backends, hot-reloaded on file change (poll mtime every 2 s).
+- `static`: YAML list of backends, hot-reloaded on file change. Every 2 s the provider reads the whole file and compares its SHA-256 with the last one (M6 decision, replacing the original "poll mtime": mtime can have 1 s granularity, copy tools preserve it, and a replacement file can carry an older one). A file that fails to read, parse or validate keeps the last good list and is counted in `lb_discovery_errors_total`.
 - `ec2`: every 10 s, `DescribeInstances` filtered by tag `lb-pool=<name>` and state `running`; private IP + configured port. New instances enter as RECOVERING and must pass health checks before receiving traffic. This holds in panic mode too: panic only uses admitted backends.
 
 ### 4.5 Metrics (Prometheus, `:9100/metrics`)

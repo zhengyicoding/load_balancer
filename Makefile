@@ -2,7 +2,7 @@
 STATICCHECK_VERSION ?= v0.7.0
 VEGETA_VERSION ?= v12.12.0
 
-.PHONY: build test bench lint up down tla tla-full failover-test metrics-test discovery-test load-test soak-test tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy aws-spread aws-replace aws-rss
+.PHONY: build test bench lint up down tla tla-full tla-demo failover-test metrics-test discovery-test load-test soak-test tf-init tf-fmt tf-validate tf-plan tf-apply tf-destroy aws-spread aws-replace aws-rss
 
 build:
 	go build -o bin/ ./cmd/...
@@ -36,6 +36,10 @@ tla:
 # but their target (four more full 3 x 3 safety searches).
 tla-full:
 	TLA_FULL=1 tla/tlc.sh
+
+# M10 demo: only the retry-off model (about a second), with TLC's counterexample.
+tla-demo:
+	TLA_DEMO=1 tla/tlc.sh
 
 # RETRY=off make failover-test runs the negative control (retry disabled).
 failover-test:
