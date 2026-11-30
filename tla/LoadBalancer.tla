@@ -1,6 +1,7 @@
 ---------------------------- MODULE LoadBalancer ----------------------------
 (***************************************************************************)
-(* The load balancer's routing, health and retry logic (M7).               *)
+(* The load balancer's routing, health and retry logic (M7), with panic   *)
+(* mode and re-addressing (M8.5).                                          *)
 (*                                                                         *)
 (* Each action models one piece of Go code; docs/ARCHITECTURE.md "TLA+     *)
 (* model (M7)" has the action -> Go table and the abstractions:            *)
@@ -9,6 +10,8 @@
 (*     at any moment (Expire models an entry aging past the 5 s window);   *)
 (*   - "assignment" is the operator Target, because the Go selector is a   *)
 (*     pure function of the health snapshot and keeps no per-session state.*)
+(*   - panic mode is the operator Panic, a function of view and adm, as    *)
+(*     the Go snapshot computes it when it is built.                       *)
 (*                                                                         *)
 (* Safety properties are action properties: they look at one step (the     *)
 (* state before and after it), so the model needs no event history.        *)
@@ -22,6 +25,7 @@ CONSTANTS
     RetryEnabled,  \* retry.enabled
     MaxInflight,   \* number of request slots
     None,          \* "no backend" / empty slot
+    PanicPct,      \* health.panic_threshold in percent; 0 disables panic mode
     Bug            \* "none", or a deliberate mutation (see the Mutations note)
 
 ASSUME
@@ -31,12 +35,19 @@ ASSUME
     /\ RetryEnabled \in BOOLEAN
     /\ MaxInflight \in Nat
     /\ None \notin Backends
-    /\ Bug \in {"none", "anytarget", "routedown", "brokenok"}
+    /\ PanicPct \in 0..100
+    /\ Bug \in {"none", "anytarget", "routedown", "brokenok",
+                "panicabove", "panicall", "nopanic", "keepadm"}
 
 (* Mutations, used only by tla/tlc.sh to show each property catches a bug: *)
 (*   anytarget: Route picks any routable backend, not Target(s)            *)
 (*   routedown: selection treats DOWN as routable                          *)
 (*   brokenok:  Complete answers 200 on a connection severed by a crash    *)
+(*   panicabove: panic triggers with one more routable backend than the    *)
+(*              threshold allows                                           *)
+(*   panicall:  panic routes over every backend, admitted or not           *)
+(*   nopanic:   selection ignores panic mode                               *)
+(*   keepadm:   Readdress keeps the backend's admission                    *)
 (* (Retry off is RetryEnabled = FALSE, LoadBalancerBuggy.cfg.)              *)
 
 \* Thresholds from internal/health/state.go.
@@ -56,34 +67,68 @@ VARIABLES
     alive,     \* ground truth: is the backend process up?
     view,      \* the LB's published health state per backend
     cnt,       \* tracker counters: fails, oks, p (unexpired passive failures)
+    adm,       \* Tracker.Admitted: UP since the backend was added/re-addressed
+    upSinceAddr, \* ghost: same meaning as adm, kept independently, so a bug
+               \* in adm's bookkeeping (Bug = "keepadm") is caught
     probeOK,   \* a 2xx probe result sampled but not yet delivered
     inflight,  \* request slots: None, or a request attempt
     rsp        \* status code the client got in this step: "none", "200", "502"
 
-vars == <<alive, view, cnt, probeOK, inflight, rsp>>
+vars == <<alive, view, cnt, adm, upSinceAddr, probeOK, inflight, rsp>>
+
+----------------------------------------------------------------------------
+(* Panic mode: pool.PanicMode, computed per snapshot (M8.5).              *)
+
+AdmSet(a)      == {b \in Backends : a[b]}
+RoutableSet(v) == {b \in Backends : v[b] \in Routable}
+
+\* Fewer than PanicPct % of the admitted backends are routable. Integer
+\* arithmetic, as in Go: exactly at the threshold is not panic.
+Panic(v, a) ==
+    LET nA == Cardinality(AdmSet(a))  nR == Cardinality(RoutableSet(v)) IN
+    nA > 0 /\ nR * 100 < PanicPct * nA
+
+\* The panic test the selection uses (differs from Panic only in mutations).
+\* panicabove: (nR - 1) * 100 < PanicPct * nA, written without subtraction.
+SelPanic(v, a) ==
+    LET nA == Cardinality(AdmSet(a))  nR == Cardinality(RoutableSet(v)) IN
+    CASE Bug = "nopanic"    -> FALSE
+      [] Bug = "panicabove" -> nA > 0 /\ nR * 100 < PanicPct * nA + 100
+      [] OTHER              -> Panic(v, a)
 
 ----------------------------------------------------------------------------
 (* Selection: proxy.HashRing (walk in internal/proxy/selector.go).         *)
 
 SelRoutable == IF Bug = "routedown" THEN Routable \cup {"DOWN"} ELSE Routable
+SelRoutableSet(v) == {b \in Backends : v[b] \in SelRoutable}
+
+\* Snapshot.Selectable: routable, or in panic every admitted backend.
+SelSet(v, a) ==
+    IF SelPanic(v, a)
+    THEN IF Bug = "panicall" THEN Backends ELSE AdmSet(a)
+    ELSE SelRoutableSet(v)
 
 Pos(s, b) == CHOOSE k \in 1..Len(Pref[s]) : Pref[s][k] = b
 
-\* First backend in order o, from position k on, that is selectable in view v
-\* and is not skip: walk's loop over Ring.Next.
+\* First backend in order o, from position k on, that is in set S and is not
+\* skip: walk's loop over Ring.Next.
 RECURSIVE Walk(_, _, _, _)
-Walk(o, k, v, skip) ==
+Walk(o, k, S, skip) ==
     IF k > Len(o) THEN None
-    ELSE IF v[o[k]] \in SelRoutable /\ o[k] # skip THEN o[k]
-    ELSE Walk(o, k + 1, v, skip)
+    ELSE IF o[k] \in S /\ o[k] # skip THEN o[k]
+    ELSE Walk(o, k + 1, S, skip)
 
-FirstIn(s, v, skip) == Walk(Pref[s], 1, v, skip)
+FirstIn(s, S, skip) == Walk(Pref[s], 1, S, skip)
 
-\* HashRing.Select: the session's assignment under view v.
-TargetV(s, v) == FirstIn(s, v, None)
-Target(s)     == TargetV(s, view)
-\* HashRing.Retry: the first selectable backend for s other than the failed one.
-RetryTarget(s, failed) == FirstIn(s, view, failed)
+\* HashRing.Select: the session's assignment under view v and admission a.
+TargetV(s, v, a) == FirstIn(s, SelSet(v, a), None)
+Target(s)        == TargetV(s, view, adm)
+\* HashRing.Retry: the first routable backend for s other than the failed
+\* one; in panic with none, the first selectable (admitted) one.
+RetryTarget(s, failed) ==
+    LET t == FirstIn(s, SelRoutableSet(view), failed) IN
+    IF t # None \/ ~SelPanic(view, adm) THEN t
+    ELSE FirstIn(s, SelSet(view, adm), failed)
 
 ----------------------------------------------------------------------------
 (* Health: health.Step (internal/health/state.go), one case per row.       *)
@@ -113,16 +158,22 @@ StepPassive(t) ==
          ELSE [t EXCEPT !.st = "SUSPECT", !.p = t.p + 1]
     ELSE t
 
-\* Apply tracker t2 to backend b (Checker.publish via Snapshot.WithHealth).
+\* Apply tracker t2 to backend b (Checker.publish via
+\* Snapshot.WithHealthAdmitted). Step sets Admitted on reaching UP and never
+\* clears it; the ghost upSinceAddr has its own update.
 SetTr(b, t2) ==
     /\ view' = [view EXCEPT ![b] = t2.st]
     /\ cnt'  = [cnt  EXCEPT ![b] = [fails |-> t2.fails, oks |-> t2.oks, p |-> t2.p]]
+    /\ adm'  = [adm  EXCEPT ![b] = @ \/ t2.st = "UP"]
+    /\ upSinceAddr' = [upSinceAddr EXCEPT ![b] = @ \/ t2.st = "UP"]
 
 ----------------------------------------------------------------------------
 Init ==
     /\ alive \in [Backends -> BOOLEAN]               \* static backends start UP even if dead
     /\ view \in [Backends -> {"UP", "RECOVERING"}]   \* RECOVERING: added by discovery
     /\ cnt = [b \in Backends |-> [fails |-> 0, oks |-> 0, p |-> 0]]
+    /\ adm = [b \in Backends |-> view[b] = "UP"]          \* static backends start admitted
+    /\ upSinceAddr = [b \in Backends |-> view[b] = "UP"]
     /\ probeOK = [b \in Backends |-> FALSE]
     /\ inflight = [i \in Slots |-> None]
     /\ rsp = "none"
@@ -137,13 +188,13 @@ Crash(b) ==
                       THEN [inflight[i] EXCEPT !.ph = "broken"]
                       ELSE inflight[i]]
     /\ rsp' = "none"
-    /\ UNCHANGED <<view, cnt, probeOK>>
+    /\ UNCHANGED <<view, cnt, adm, upSinceAddr, probeOK>>
 
 Recover(b) ==
     /\ ~alive[b]
     /\ alive' = [alive EXCEPT ![b] = TRUE]
     /\ rsp' = "none"
-    /\ UNCHANGED <<view, cnt, probeOK, inflight>>
+    /\ UNCHANGED <<view, cnt, adm, upSinceAddr, probeOK, inflight>>
 
 (* probeLoop: a GET /healthz that returned 2xx. Its result is delivered    *)
 (* later and may be stale (b can crash in between). One prober goroutine   *)
@@ -152,7 +203,7 @@ ProbeSample(b) ==
     /\ alive[b] /\ ~probeOK[b]
     /\ probeOK' = [probeOK EXCEPT ![b] = TRUE]
     /\ rsp' = "none"
-    /\ UNCHANGED <<alive, view, cnt, inflight>>
+    /\ UNCHANGED <<alive, view, cnt, adm, upSinceAddr, inflight>>
 
 (* Checker.handleProbe -> Step(ProbeOK | ProbeFail). A failed probe can    *)
 (* arrive at any time (timeout, non-2xx, refused), also from a live b.     *)
@@ -179,7 +230,27 @@ Expire(b) ==
     /\ cnt[b].p > 0
     /\ cnt' = [cnt EXCEPT ![b].p = @ - 1]
     /\ rsp' = "none"
-    /\ UNCHANGED <<alive, view, probeOK, inflight>>
+    /\ UNCHANGED <<alive, view, adm, upSinceAddr, probeOK, inflight>>
+
+(* Discovery (M6): same ID, new address. Checker.applyMembership treats it *)
+(* as a new host: a new tracker (RECOVERING, counters and admission        *)
+(* cleared) and a new prober whose generation makes the old prober's       *)
+(* outstanding result stale (probeOK cleared). The new host may be up or   *)
+(* not. Abstraction: a request already sent to the old host finishes there *)
+(* in Go; here it is severed like a crash (an over-approximation: more     *)
+(* 502s). A request still dialing dials the new host.                      *)
+Readdress(b) ==
+    /\ \E up \in BOOLEAN : alive' = [alive EXCEPT ![b] = up]
+    /\ view' = [view EXCEPT ![b] = "RECOVERING"]
+    /\ cnt' = [cnt EXCEPT ![b] = [fails |-> 0, oks |-> 0, p |-> 0]]
+    /\ adm' = IF Bug = "keepadm" THEN adm ELSE [adm EXCEPT ![b] = FALSE]
+    /\ upSinceAddr' = [upSinceAddr EXCEPT ![b] = FALSE]
+    /\ probeOK' = [probeOK EXCEPT ![b] = FALSE]
+    /\ inflight' = [i \in Slots |->
+                      IF inflight[i] # None /\ inflight[i].b = b /\ inflight[i].ph = "sent"
+                      THEN [inflight[i] EXCEPT !.ph = "broken"]
+                      ELSE inflight[i]]
+    /\ rsp' = "none"
 
 (* Handler.ServeHTTP: pool.Load + Selector.Select. rt: the request is      *)
 (* retryable (method in retry.methods and ContentLength == 0). When        *)
@@ -189,12 +260,12 @@ Route(s, i) ==
     /\ inflight[i] = None
     /\ Target(s) # None
     /\ \E rt \in BOOLEAN, t \in IF Bug = "anytarget"
-                                THEN {b \in Backends : view[b] \in SelRoutable}
+                                THEN SelSet(view, adm)
                                 ELSE {Target(s)} :
          inflight' = [inflight EXCEPT ![i] =
                         [s |-> s, b |-> t, att |-> 1, rt |-> rt, ph |-> "dial"]]
     /\ rsp' = "none"
-    /\ UNCHANGED <<alive, view, cnt, probeOK>>
+    /\ UNCHANGED <<alive, view, cnt, adm, upSinceAddr, probeOK>>
 
 (* Transport dial. Connected: the request is sent. Dial error (isDialError):*)
 (* nothing was sent; ErrorHandler flags a retry if the attempt is          *)
@@ -210,7 +281,7 @@ Dial(i) ==
                  /\ rsp' = "none"
             ELSE /\ inflight' = [inflight EXCEPT ![i] = None]
                  /\ rsp' = "502"
-    /\ UNCHANGED <<alive, view, cnt, probeOK>>
+    /\ UNCHANGED <<alive, view, cnt, adm, upSinceAddr, probeOK>>
 
 (* The aw.retry branch: reload the snapshot, HashRing.Retry. The second    *)
 (* attempt is never retryable. No other routable backend: 502.             *)
@@ -225,7 +296,7 @@ Retry(i) ==
        ELSE /\ inflight' = [inflight EXCEPT ![i] =
                               [s |-> r.s, b |-> t, att |-> 2, rt |-> FALSE, ph |-> "dial"]]
             /\ rsp' = "none"
-    /\ UNCHANGED <<alive, view, cnt, probeOK>>
+    /\ UNCHANGED <<alive, view, cnt, adm, upSinceAddr, probeOK>>
 
 (* The response: ModifyResponse (200), or ErrorHandler for an error on an  *)
 (* established connection (reset, EOF): 502, never retried.                *)
@@ -234,19 +305,19 @@ Complete(i) ==
     /\ r # None /\ r.ph \in {"sent", "broken"}
     /\ inflight' = [inflight EXCEPT ![i] = None]
     /\ rsp' = IF r.ph = "sent" \/ Bug = "brokenok" THEN "200" ELSE "502"
-    /\ UNCHANGED <<alive, view, cnt, probeOK>>
+    /\ UNCHANGED <<alive, view, cnt, adm, upSinceAddr, probeOK>>
 
 Next ==
     \/ \E b \in Backends :
           Crash(b) \/ Recover(b) \/ ProbeSample(b) \/ Probe(b)
-          \/ PassiveFail(b) \/ Expire(b)
+          \/ PassiveFail(b) \/ Expire(b) \/ Readdress(b)
     \/ \E s \in Sessions, i \in Slots : Route(s, i)
     \/ \E i \in Slots : Dial(i) \/ Retry(i) \/ Complete(i)
 
 (* Fairness: probers are ticker loops with a timeout, Checker.Run always   *)
 (* drains their channel, and dial_timeout / response_header_timeout bound  *)
 (* each request phase. The environment (crashes, restarts, new requests,   *)
-(* passive reports, the passage of time) gets no fairness.                 *)
+(* passive reports, the passage of time, re-addressing) gets no fairness.  *)
 ReqFairness  == \A i \in Slots : WF_vars(Dial(i)) /\ WF_vars(Retry(i)) /\ WF_vars(Complete(i))
 Fairness ==
     /\ \A b \in Backends : WF_vars(ProbeSample(b)) /\ WF_vars(Probe(b))
@@ -286,14 +357,37 @@ TypeOK ==
     /\ alive \in [Backends -> BOOLEAN]
     /\ view \in [Backends -> States]
     /\ cnt \in [Backends -> [fails : 0..DownAfter - 1, oks : 0..UpAfter - 1, p : 0..PassiveN - 1]]
+    /\ adm \in [Backends -> BOOLEAN]
+    /\ upSinceAddr \in [Backends -> BOOLEAN]
     /\ probeOK \in [Backends -> BOOLEAN]
     /\ inflight \in [Slots -> Req \cup {None}]
     /\ rsp \in {"none", "200", "502"}
 
+\* Every routable backend is admitted (pool.Snapshot forces it too).
+RoutableAdmitted == \A b \in Backends : view[b] \in Routable => adm[b]
+
+\* Admission is earned again after a new address (checked against the ghost).
+AdmittedImpliesUp == \A b \in Backends : adm[b] => upSinceAddr[b]
+
 \* A request is only dispatched (Select or Retry, from the snapshot it read)
-\* to a backend whose view is UP or SUSPECT.
+\* to a backend whose view is UP or SUSPECT, unless panic held in that view
+\* at dispatch time, and then only to an admitted backend.
 NeverRouteToDown ==
-    [][\A i \in Slots : Dispatched(i) => view[inflight'[i].b] \in Routable]_vars
+    [][\A i \in Slots : Dispatched(i) =>
+          LET b == inflight'[i].b IN
+          view[b] \in Routable \/ (Panic(view, adm) /\ adm[b])]_vars
+
+\* No request is ever dispatched to a backend that has not been UP since it
+\* was added or re-addressed (SPEC.md 4.4), panic mode included.
+NeverRouteToUnadmitted ==
+    [][\A i \in Slots : Dispatched(i) => adm[inflight'[i].b]]_vars
+
+\* In panic mode, a first attempt goes to the session's first admitted
+\* backend in ring order, whatever its health (the ring over all admitted
+\* backends).
+PanicRoutesToOwner ==
+    [][\A i \in Slots : (Dispatched(i) /\ inflight'[i].att = 1 /\ Panic(view, adm))
+          => inflight'[i].b = FirstIn(inflight'[i].s, AdmSet(adm), None)]_vars
 
 \* No request succeeds on a dead backend, nor on a connection that a crash
 \* severed (even if the backend has restarted since).
@@ -317,7 +411,7 @@ AffinityHolds ==
     [][ /\ \A i \in Slots : (Dispatched(i) /\ inflight'[i].att = 1)
                                => inflight'[i].b = Target(inflight'[i].s)
         /\ \A s \in Sessions :
-             LET a == TargetV(s, view)  a2 == TargetV(s, view') IN
+             LET a == TargetV(s, view, adm)  a2 == TargetV(s, view', adm') IN
              (a # None /\ a2 # a) =>
                  \/ view'[a] \notin Routable
                  \/ (a2 # None /\ Pos(s, a2) < Pos(s, a))
@@ -363,11 +457,22 @@ W9_FailedOverState  == ~\E s \in Sessions : Target(s) \notin {None, Pref[s][1]}
 \* A session's owner returns to UP while the session is elsewhere.
 W10_Failback        == [][~\E b \in Backends : view[b] = "RECOVERING" /\ view'[b] = "UP"
                                                /\ Home(b) /\ OtherRoutable(b)]_vars
-\* No routable backend at all (every one marked DOWN): Route answers 503.
+\* No routable backend at all (every one marked DOWN): with PanicPct > 0,
+\* panic routes over the admitted backends; with PanicPct = 0, Route
+\* answers 503.
 W11_NoBackendState  == ~\A b \in Backends : view[b] = "DOWN"
 \* The single-retry limit: the retry also fails to dial, and the client gets
 \* 502 while another backend is routable.
 W12_SecondDialError == [][~\E i \in Slots : Answered(i, "502") /\ inflight[i].att = 2
                                             /\ inflight[i].ph = "dial"
                                             /\ OtherRoutable(inflight[i].b)]_vars
+\* Panic mode: a dispatch to a backend whose view is DOWN.
+W13_PanicDispatch   == [][~\E i \in Slots : Dispatched(i) /\ view[inflight'[i].b] = "DOWN"]_vars
+\* The cascade fix: a dispatch to a backend marked DOWN that is alive (its
+\* probes failed, it still serves). A "200 while the view is DOWN" witness
+\* would not do: a straggler dispatched while UP reaches it without panic.
+W14_PanicDispatchAlive ==
+    [][~\E i \in Slots : Dispatched(i) /\ view[inflight'[i].b] = "DOWN" /\ alive[inflight'[i].b]]_vars
+\* A re-addressed backend loses its admission (only Readdress does that).
+W15_AdmissionReset  == [][~\E b \in Backends : adm[b] /\ ~adm'[b]]_vars
 =============================================================================

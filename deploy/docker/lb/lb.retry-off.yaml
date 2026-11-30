@@ -20,6 +20,7 @@ health:
   timeout: 300ms
   jitter: 0.1
   path: /healthz
+  panic_threshold: 0.5
 retry:
   enabled: false
   methods: [GET, HEAD, PUT, DELETE, OPTIONS]

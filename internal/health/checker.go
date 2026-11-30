@@ -61,6 +61,10 @@ type Checker struct {
 	OnRemove     func(id string)
 	OnMembership func(n int)
 	OnRejected   func(err error)
+	// OnPanic, if set before Run, is called from the writer goroutine after a
+	// stored snapshot enters (on) or leaves panic mode, with the new
+	// snapshot's routable and admitted counts (M8.5: lb_panic_* metrics).
+	OnPanic func(on bool, routable, admitted int)
 
 	passive chan string
 	probes  chan probeResult
@@ -247,10 +251,12 @@ func (c *Checker) applyMembership(desired []config.Backend) bool {
 	}
 
 	h := make([]pool.State, len(built.Backends))
+	adm := make([]bool, len(built.Backends))
 	for i, b := range built.Backends {
 		h[i] = c.trackers[b.ID].State
+		adm[i] = c.trackers[b.ID].Admitted
 	}
-	c.pool.Store(built.WithHealth(h))
+	c.store(cur, built.WithHealthAdmitted(h, adm))
 
 	for _, b := range built.Backends {
 		if fresh[b.ID] {
@@ -301,14 +307,35 @@ func (c *Checker) handle(id string, ev Event) bool {
 func (c *Checker) publish() {
 	cur := c.pool.Load()
 	h := make([]pool.State, len(cur.Backends))
+	adm := make([]bool, len(cur.Backends))
 	for i, b := range cur.Backends {
 		if t, ok := c.trackers[b.ID]; ok {
-			h[i] = t.State
+			h[i], adm[i] = t.State, t.Admitted
 		} else {
-			h[i] = cur.Health[i]
+			h[i], adm[i] = cur.Health[i], cur.Admitted(i)
 		}
 	}
-	c.pool.Store(cur.WithHealth(h))
+	c.store(cur, cur.WithHealthAdmitted(h, adm))
+}
+
+// store publishes next, which replaces prev, and reports a change of panic
+// mode: one log line and one OnPanic call per edge, after the store.
+func (c *Checker) store(prev, next *pool.Snapshot) {
+	c.pool.Store(next)
+	if prev.Panic() == next.Panic() {
+		return
+	}
+	pct := float64(next.PanicThresholdBP()) / 100
+	if next.Panic() {
+		c.logf("health: entering panic mode: %d of %d admitted backends routable (< %g%%); routing over all %d admitted backends, ignoring health",
+			next.NumRoutable(), next.NumAdmitted(), pct, next.NumAdmitted())
+	} else {
+		c.logf("health: leaving panic mode: %d of %d admitted backends routable (threshold %g%%)",
+			next.NumRoutable(), next.NumAdmitted(), pct)
+	}
+	if c.OnPanic != nil {
+		c.OnPanic(next.Panic(), next.NumRoutable(), next.NumAdmitted())
+	}
 }
 
 // StatusHandler serves the current snapshot's health as JSON:

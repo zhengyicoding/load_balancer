@@ -109,10 +109,11 @@ Hot path rules: no locks, no allocations beyond what `net/http` needs. The pool 
 - **Passive:** a connection error or 502/503/504 from a backend counts as a failure immediately; 3 passive failures within 5 s mark it DOWN without waiting for the probe.
 - **Retry:** on connection refused/reset before any bytes are sent, retry once on the next healthy backend on the ring. Only for idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS) unless config allows otherwise.
 - State machine per backend: `UP → SUSPECT → DOWN → RECOVERING → UP`. Document it in ARCHITECTURE.md; the TLA+ model (M7) must model the same states.
+- **Panic threshold (M8.5):** `health.panic_threshold` (default 0.5, 0 disables). A backend is *admitted* once it has been UP since it was added (static backends start admitted; a discovered or re-addressed backend earns it on its first UP). When fewer than the threshold's share of the admitted backends are routable, including zero, the LB routes by the ring over every admitted backend, ignoring health, as Envoy's panic mode does; a retry in panic prefers a routable backend. With no admitted backend (a cold start) the LB answers 503. Entering and leaving panic are logged.
 
 ### 4.4 Discovery
 - `static`: YAML list of backends, hot-reloaded on file change (poll mtime every 2 s).
-- `ec2`: every 10 s, `DescribeInstances` filtered by tag `lb-pool=<name>` and state `running`; private IP + configured port. New instances enter as RECOVERING and must pass health checks before receiving traffic.
+- `ec2`: every 10 s, `DescribeInstances` filtered by tag `lb-pool=<name>` and state `running`; private IP + configured port. New instances enter as RECOVERING and must pass health checks before receiving traffic. This holds in panic mode too: panic only uses admitted backends.
 
 ### 4.5 Metrics (Prometheus, `:9100/metrics`)
 - `lb_requests_total{backend,code}` counter
@@ -121,6 +122,7 @@ Hot path rules: no locks, no allocations beyond what `net/http` needs. The pool 
 - `lb_backend_up{backend}` gauge
 - `lb_backend_state_transitions_total{backend,from,to}` counter
 - `lb_retries_total`, `lb_failovers_total`
+- `lb_panic_mode` gauge, `lb_panic_entries_total` counter, `lb_panic_seconds_total` counter (M8.5)
 
 ### 4.6 Test backend (`cmd/backend`)
 - Returns its ID and the session key it received.
@@ -167,23 +169,43 @@ Static hot-reload and EC2 tag provider (EC2 tested with a mocked client interfac
 
 ### M7 — TLA+ verification
 Model in `tla/LoadBalancer.tla`:
-- Constants: `Backends`, `Sessions` (TLC models: safety properties, mutations and witnesses on 3 backends × 3 sessions; liveness on 3 backends × 1 session).
+- Constants: `Backends`, `Sessions` (TLC models: safety properties, mutations and witnesses on 3 backends × 3 sessions; liveness on smaller models, see below).
 - Variables: `alive` (ground truth), `view` (LB's health belief, using the §4.3 states), `assignment` (session → backend), `inflight`.
 - Actions: `Crash(b)`, `Recover(b)`, `Probe(b)` (updates `view` from `alive`), `PassiveFail(b)`, `Route(s)`, `Complete(req)`, `Retry(req)`.
 - Invariants:
-  - `NeverRouteToDown`: a request is only dispatched to a backend whose view is UP or SUSPECT.
+  - `NeverRouteToDown`: a request is only dispatched to a backend whose view is UP or SUSPECT, unless panic mode (M8.5) held in the view it read at dispatch time, and then only to an admitted backend.
+  - `NeverRouteToUnadmitted` (M8.5): no request is ever dispatched to a backend that has not been UP since it was added or re-addressed, panic mode included.
+  - `PanicRoutesToOwner` (M8.5): in panic mode, a first attempt goes to the session's first admitted backend in ring order, whatever its health.
   - `NeverCompleteOnDead`: no request completes successfully on a backend where `alive` is FALSE (it fails and is retried instead).
   - `AffinityHolds`: if a session's assigned backend stays UP in `view`, the session keeps routing to it.
 - Liveness (with fairness): if a backend crashes, `view` eventually marks it DOWN.
-- Liveness is checked on 3 backends × 1 session (`LoadBalancerLiveness.cfg`), because on 3 × 3 it did not finish in reasonable time. That is sound: requests never write health state, so the behaviours projected onto the health variables (all that `CrashDetected` mentions) are the same for any number of sessions; and requests don't interact, so a request's progress doesn't depend on its session. ARCHITECTURE.md "TLA+ model (M7)" has the full argument.
-- Liveness mutation: the spec without weak fairness on `Probe` must make TLC report `CrashDetected` violated, so the liveness property is shown to check something.
-- Note in ARCHITECTURE.md: the LB cannot know about a crash instantly, so "never routes to a failed server" is proven as the two invariants above (never dispatch to a DOWN backend; never *succeed* on a dead one). The resume wording should match this.
+- Liveness is checked on small models, because on 3 × 3 it did not finish in reasonable time: `CrashDetected` on 1 backend with no requests (`LoadBalancerLivenessCrash.cfg`), `RequestsAnswered` on 2 backends × 1 session (`LoadBalancerLivenessRequests.cfg`) (M8.5; M7 used 3 × 1 for both). That is sound: requests never write health state; each backend's health actions read and write only that backend's health (one tracker per backend), so `CrashDetected`, a per-backend property, holds for N backends iff for one; and a request's next step is always enabled whatever the health or its session, so its progress doesn't depend on either. ARCHITECTURE.md "TLA+ model (M7)" has the full argument.
+- Liveness mutation: the spec without weak fairness on `Probe` (on the 1-backend model) must make TLC report `CrashDetected` violated, so the liveness property is shown to check something.
+- Note in ARCHITECTURE.md: the LB cannot know about a crash instantly, so "never routes to a failed server" is proven as the two invariants above (never dispatch to a DOWN backend outside panic mode; never *succeed* on a dead one). The resume wording should match this, including the panic exception.
 - `make tla` runs TLC via `tla2tools.jar` (download in a script, don't commit the jar).
 **Accept:** TLC reports no violations; also add a deliberately broken variant (`LoadBalancerBuggy.cfg`, retry disabled) that TLC catches — proves the invariants actually check something. `make tla` reports the wall time of every run and the total.
 
 ### M8 — Load testing
 `bench/load.sh` using `vegeta` against compose: 1k, 5k, 10k rps for 60 s each.
 **Accept:** RESULTS.md has throughput, p50/p99 end-to-end latency, p99 routing decision latency, and error rate per run, plus machine specs.
+
+### M8.5 — Overload resilience and soak test
+**Part 1: panic threshold** (fixes the M8 15k cascade, where the CPU-saturated LB's probes timed out, every healthy backend was marked DOWN and the LB answered 503 with no backend routable).
+- `health.panic_threshold` as in §4.3, `lb_panic_mode`, `lb_panic_entries_total`, `lb_panic_seconds_total`, a log line on entering and leaving.
+- **Zero routable routes in panic too** (over the admitted backends). The M8 cascade was exactly the zero-routable case, so keeping the fast 503 there would keep that outage. Cost: when every backend is really dead, the client gets a 502 after the dial and the retry (up to 2 × `dial_timeout`) instead of an immediate 503. `panic_threshold: 0` keeps the M8 behaviour.
+- **Never-UP backends are excluded** (admitted only), so §4.4 holds; the panic fraction is routable / admitted. A re-addressed backend is a new host and loses admission.
+- **Load shedding is not part of M8.5** (decided): a max in-flight limit with a fast 503 would keep LB CPU below saturation, but rejects requests panic mode might serve, needs a limit tuned per machine, and would confound the before/after. It is a design note for M9/M10.
+- TLA+: the M7 model gains admission (`adm`), a ghost `upSinceAddr`, `Readdress(b)`, the panic-aware selection and the properties above, plus `RoutableAdmitted` and `AdmittedImpliesUp`. New mutations, each caught: `panicabove` (panic one routable backend early → `NeverRouteToDown`), `panicall` (panic over unadmitted backends → `NeverRouteToUnadmitted`), `nopanic` (→ `PanicRoutesToOwner`), `keepadm` (re-addressing keeps admission → `AdmittedImpliesUp`). Every M7 property, mutation and witness still passes. `make tla` also checks the model with panic off.
+- Unit tests for the threshold edges (exactly at it, one above, one below, zero routable, cold start) and for admission (static start, re-address reset).
+**Accept:**
+- `make failover-test` unaffected and asserts no panic entry (1 of 5 down is 80% routable).
+- The 15k knee rerun before/after on the same script and pins (`LB_CONFIG=lb.panic-off.yaml` vs `lb.yaml`, 3 reps each, alternated, fresh containers): errors by status code, time in panic, entries, state transitions, LB CPU, reported as measured.
+
+**Part 2: soak test** (decides whether the M8 heap/RSS growth is a leak).
+- `bench/soak.sh` (`make soak-test`): 5k rps for 30 min on the pinned setup, fresh containers; `/metrics` every 30 s (goroutines, heap in use, open fds, RSS); heap and goroutine profiles at 60 s and 10 s before the end, diffed.
+- Verdict (`bench/soakstat`): slopes over the first and second halves. LEAK if heap in use or goroutines keep growing in the second half; PLATEAU (settling) if nothing grows; INCONCLUSIVE otherwise. A leak is identified from the heap diff, fixed, and the soak rerun before/after.
+- The verdict is stated "at 5k rps": a plateau there does not rule out growth at higher concurrency.
+**Accept:** RESULTS.md has the before/after table, the soak series and the verdict with its detection limit.
 
 ### M9 — AWS deployment (Terraform)
 `deploy/terraform`:
@@ -194,6 +216,7 @@ Model in `tla/LoadBalancer.tla`:
 - IAM role for the LB allowing `ec2:DescribeInstances` only.
 - Outputs: LB public DNS.
 - AWS Budget alarm at $10.
+- Design note (from M8.5): no load shedding yet. Revisit a max in-flight limit (fast 503) with the limit sized for the t3.small.
 **Accept:** `make tf-plan` is clean; after I approve `apply`, curl the LB DNS, terminate one backend instance, ASG replaces it, LB picks it up automatically. Document results, then `terraform destroy`.
 
 ### M10 — Docs and demo

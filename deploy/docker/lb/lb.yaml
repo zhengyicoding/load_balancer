@@ -18,6 +18,7 @@ health:
   timeout: 300ms
   jitter: 0.1
   path: /healthz
+  panic_threshold: 0.5 # M8.5: < 50% of admitted backends routable -> route over all admitted
 retry:
   enabled: true
   methods: [GET, HEAD, PUT, DELETE, OPTIONS]

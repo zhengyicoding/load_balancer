@@ -360,6 +360,85 @@ func counterDiff(start, end []promSample, name, by string) map[string]float64 {
 	return m
 }
 
+// counterDiffKey sums end − start of name by the given labels, joined by
+// spaces in the key (e.g. "b1 UP SUSPECT").
+func counterDiffKey(start, end []promSample, name string, by ...string) map[string]float64 {
+	key := func(s promSample) string {
+		parts := make([]string, len(by))
+		for i, l := range by {
+			parts[i] = s.labels[l]
+		}
+		return strings.Join(parts, " ")
+	}
+	m := map[string]float64{}
+	for _, s := range end {
+		if s.name == name {
+			m[key(s)] += s.value
+		}
+	}
+	for _, s := range start {
+		if s.name == name {
+			m[key(s)] -= s.value
+		}
+	}
+	for k, v := range m {
+		if v == 0 {
+			delete(m, k)
+		}
+	}
+	return m
+}
+
+// scalar returns the value of an unlabelled sample, and whether it exists.
+func scalar(ss []promSample, name string) (float64, bool) {
+	for _, s := range ss {
+		if s.name == name && len(s.labels) == 0 {
+			return s.value, true
+		}
+	}
+	return 0, false
+}
+
+// LBCounters are the LB's own counts over the window (M8.5), from the
+// /metrics diff: what the LB answered, panic mode, health churn.
+type LBCounters struct {
+	Codes          map[string]float64 `json:"codes"`         // lb_requests_total by code
+	NoBackend      map[string]float64 `json:"no_backend"`    // lb_requests_total{backend="none"} by code
+	Transitions    map[string]float64 `json:"transitions"`   // "backend FROM TO" -> count
+	PanicEntries   float64            `json:"panic_entries"` // lb_panic_entries_total
+	PanicSeconds   float64            `json:"panic_seconds"` // lb_panic_seconds_total
+	PanicModeEnd   float64            `json:"panic_mode_end"`
+	HasPanic       bool               `json:"has_panic"` // the LB exports lb_panic_* (M8.5+)
+	Retries        float64            `json:"retries"`
+	Failovers      float64            `json:"failovers"`
+	PassiveDropped float64            `json:"passive_dropped"`
+}
+
+func lbCounters(start, end []promSample) *LBCounters {
+	diff := func(name string) float64 {
+		a, _ := scalar(start, name)
+		b, _ := scalar(end, name)
+		return b - a
+	}
+	c := &LBCounters{
+		Codes:          counterDiffKey(start, end, "lb_requests_total", "code"),
+		Transitions:    counterDiffKey(start, end, "lb_backend_state_transitions_total", "backend", "from", "to"),
+		NoBackend:      map[string]float64{},
+		PanicEntries:   diff("lb_panic_entries_total"),
+		PanicSeconds:   diff("lb_panic_seconds_total"),
+		Retries:        diff("lb_retries_total"),
+		Failovers:      diff("lb_failovers_total"),
+		PassiveDropped: diff("lb_passive_reports_dropped_total"),
+	}
+	for k, v := range counterDiffKey(start, end, "lb_requests_total", "backend", "code") {
+		if b, code, _ := strings.Cut(k, " "); b == "none" {
+			c.NoBackend[code] = v
+		}
+	}
+	c.PanicModeEnd, c.HasPanic = scalar(end, "lb_panic_mode")
+	return c
+}
+
 // statSample is one container's docker stats reading.
 type statSample struct {
 	TS     float64 // host unix seconds
@@ -527,6 +606,7 @@ type Row struct {
 	Routing    *Bucket            `json:"routing,omitempty"`      // exact, from the /metrics diff
 	PromLine   string             `json:"prom_routing,omitempty"` // promstat's verdict line
 	PerBackend map[string]float64 `json:"per_backend,omitempty"`  // lb_requests_total diff (lb) or per URL host (direct)
+	LB         *LBCounters        `json:"lb,omitempty"`           // lb only: LB-side counts over the window
 	CPU        map[string]RoleCPU `json:"cpu"`
 	StartSkewS float64            `json:"start_skew_s"` // first vegeta send − host start
 	Flags      []string           `json:"flags,omitempty"`
@@ -643,6 +723,7 @@ func analyzeRun(dir string) (*Row, error) {
 		}
 		row.Routing = &bk
 		row.PerBackend = counterDiff(start, end, "lb_requests_total", "backend")
+		row.LB = lbCounters(start, end)
 		if p, err := os.ReadFile(filepath.Join(dir, "prom-routing.txt")); err == nil {
 			row.PromLine = strings.TrimSpace(strings.SplitN(string(p), "\n", 2)[0])
 		}
@@ -759,6 +840,14 @@ func writeRunReport(w io.Writer, r *Row) {
 	if len(r.PerBackend) > 0 {
 		fmt.Fprintf(w, "  per backend: %s\n", spreadText(r.PerBackend))
 	}
+	if c := r.LB; c != nil {
+		fmt.Fprintf(w, "  lb answered: codes %s; no backend (503 by the LB): %s\n", countsText(c.Codes), countsText(c.NoBackend))
+		if c.HasPanic {
+			fmt.Fprintf(w, "  panic mode: %.3f s in panic over the window, %.0f entries, mode at end %.0f\n", c.PanicSeconds, c.PanicEntries, c.PanicModeEnd)
+		}
+		fmt.Fprintf(w, "  retries %.0f, failovers %.0f, passive reports dropped %.0f\n", c.Retries, c.Failovers, c.PassiveDropped)
+		fmt.Fprintf(w, "  state transitions: %s\n", transitionsText(c.Transitions))
+	}
 	var roles []string
 	for k := range r.CPU {
 		roles = append(roles, k)
@@ -775,6 +864,56 @@ func writeRunReport(w io.Writer, r *Row) {
 	for _, e := range r.Evidence {
 		fmt.Fprintf(w, "  evidence: %s\n", e)
 	}
+}
+
+// countsText formats a count map sorted by key: "200=1000 503=5", or "none".
+func countsText(m map[string]float64) string {
+	if len(m) == 0 {
+		return "none"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = fmt.Sprintf("%s=%.0f", k, m[k])
+	}
+	return strings.Join(parts, " ")
+}
+
+// transitionsText groups "backend FROM TO" counts per backend:
+// "b1[UP>SUSPECT=2 SUSPECT>DOWN=2] b2[...]", total first.
+func transitionsText(m map[string]float64) string {
+	if len(m) == 0 {
+		return "none"
+	}
+	per := map[string][]string{}
+	total := 0.0
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		f := strings.Fields(k)
+		if len(f) != 3 {
+			continue
+		}
+		per[f[0]] = append(per[f[0]], fmt.Sprintf("%s>%s=%.0f", f[1], f[2], m[k]))
+		total += m[k]
+	}
+	bs := make([]string, 0, len(per))
+	for b := range per {
+		bs = append(bs, b)
+	}
+	sort.Strings(bs)
+	out := []string{fmt.Sprintf("total %.0f", total)}
+	for _, b := range bs {
+		out = append(out, fmt.Sprintf("%s[%s]", b, strings.Join(per[b], " ")))
+	}
+	return strings.Join(out, " ")
 }
 
 type cellKey struct {

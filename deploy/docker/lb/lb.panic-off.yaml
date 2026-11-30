@@ -1,0 +1,32 @@
+# Control for the M8.5 overload comparison (bench/load.sh with
+# LB_CONFIG=lb.panic-off.yaml): identical to lb.yaml except
+# health.panic_threshold is 0, which disables panic mode (the M8 behaviour).
+listen: ":8080"
+metrics_listen: ":9100"
+debug: false
+pprof: true
+proxy:
+  dial_timeout: 500ms
+  response_header_timeout: 5s
+  max_idle_conns_per_host: 100
+  shutdown_timeout: 10s
+routing:
+  selector: hashring
+  vnodes: 150
+session:
+  set_cookie: true
+health:
+  interval: 500ms
+  timeout: 300ms
+  jitter: 0.1
+  path: /healthz
+  panic_threshold: 0
+retry:
+  enabled: true
+  methods: [GET, HEAD, PUT, DELETE, OPTIONS]
+backends:
+  - {id: b1, addr: "backend1:9000"}
+  - {id: b2, addr: "backend2:9000"}
+  - {id: b3, addr: "backend3:9000"}
+  - {id: b4, addr: "backend4:9000"}
+  - {id: b5, addr: "backend5:9000"}

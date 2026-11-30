@@ -2,10 +2,12 @@
 # make tla: model-check tla/LoadBalancer.tla with TLC (M7).
 #
 #   1. LoadBalancer.cfg          correct model, safety: every safety property holds
-#                                (3 backends x 3 sessions)
-#   2. LoadBalancerLiveness.cfg  correct model, liveness: CrashDetected and
-#                                RequestsAnswered hold (3 backends x 1 session,
-#                                -lncheck final; docs/ARCHITECTURE.md says why)
+#                                (3 backends x 3 sessions); then the same with
+#                                panic off (PanicPct = 0)
+#   2. liveness, correct model, -lncheck final (docs/ARCHITECTURE.md says
+#      why these sizes are enough):
+#        LoadBalancerLivenessCrash.cfg     CrashDetected, 1 backend, no requests
+#        LoadBalancerLivenessRequests.cfg  RequestsAnswered, 2 backends x 1 session
 #   3. LoadBalancerBuggy.cfg     retry off: must violate RetryCoversDialFailure, with
 #                                a first-attempt dial error as the counterexample
 #   4. mutations                 each cfg checks only its target property, which
@@ -129,24 +131,30 @@ expect_liveness_violation() {
     fi
 }
 
-# gencfg NAME BUG RETRY INVARIANTS PROPERTIES [SPEC [SESSIONS]]: write
-# states/cfg/NAME.cfg. SESSIONS is 3 (default) or 1 (the liveness model).
+# gencfg NAME BUG RETRY INVARIANTS PROPERTIES [SPEC [MODEL [PANICPCT]]]:
+# write states/cfg/NAME.cfg. MODEL is 3 (default: 3 backends x 3 sessions)
+# or crash (1 backend, no requests: the CrashDetected model). PANICPCT is
+# health.panic_threshold in percent (default 50).
 gencfg() {
-    local f=$out/cfg/$1.cfg spec=${6:-Spec} sess="MCSessions  Pref <- MCPref"
-    [ "${7:-3}" = 1 ] && sess="MCSessions1  Pref <- MCPref1"
+    local f=$out/cfg/$1.cfg spec=${6:-Spec} pct=${8:-50}
+    local bs="MCBackends" sess="MCSessions  Pref <- MCPref" slots=1
+    if [ "${7:-3}" = crash ]; then
+        bs="MCBackends1" sess="MCSessions0  Pref <- MCPref0" slots=0
+    fi
     {
         echo "SPECIFICATION $spec"
         echo "CONSTANTS"
         echo "    b1 = b1  b2 = b2  b3 = b3  s1 = s1  s2 = s2  s3 = s3  None = None"
-        echo "    Backends <- MCBackends  Sessions <- $sess"
-        echo "    RetryEnabled = $3  MaxInflight = 1  Bug = \"$2\""
+        echo "    Backends <- $bs  Sessions <- $sess"
+        echo "    RetryEnabled = $3  MaxInflight = $slots  PanicPct = $pct  Bug = \"$2\""
         [ -n "$4" ] && echo "INVARIANTS $4"
         [ -n "$5" ] && echo "PROPERTIES $5"
     } >"$f"
     echo "$f"
 }
 
-safety="AffinityHolds NeverRouteToDown NeverCompleteOnDead RetryCoversDialFailure"
+safety="AffinityHolds NeverRouteToDown NeverCompleteOnDead RetryCoversDialFailure NeverRouteToUnadmitted PanicRoutesToOwner"
+invariants="TypeOK RoutableAdmitted AdmittedImpliesUp"
 without() { local x out=""; for x in $safety; do [ "$x" = "$1" ] || out="$out $x"; done; echo "$out"; }
 
 t_start=$SECONDS
@@ -157,13 +165,25 @@ tlc correct LoadBalancer.cfg "$TLC_WORKERS"
 expect_ok correct
 echo "   OK: no error. $(stats correct)"
 
+# --- 1b. panic off --------------------------------------------------------
+# PanicPct = 0 (health.panic_threshold: 0): every safety property, which
+# then reduce to the M7 ones (Panic is never true), still holds.
+echo "== panic off (PanicPct = 0, safety; 3 backends x 3 sessions)"
+tlc panic-off "$(gencfg panic-off none TRUE "$invariants" "$safety" Spec 3 0)" "$TLC_WORKERS"
+expect_ok panic-off
+echo "   OK: no error. $(stats panic-off)"
+
 # --- 2. correct model, liveness -----------------------------------------
 # -lncheck final: check liveness once on the complete graph instead of
 # periodically during the search (each check walks the whole graph so far).
-echo "== LoadBalancerLiveness.cfg (correct model, liveness; 3 backends x 1 session)"
-tlc liveness LoadBalancerLiveness.cfg "$TLC_WORKERS" -lncheck final
-expect_ok liveness
-echo "   OK: no error. $(stats liveness)"
+echo "== LoadBalancerLivenessCrash.cfg (correct model, CrashDetected; 1 backend, no requests)"
+tlc liveness-crash LoadBalancerLivenessCrash.cfg "$TLC_WORKERS" -lncheck final
+expect_ok liveness-crash
+echo "   OK: no error. $(stats liveness-crash)"
+echo "== LoadBalancerLivenessRequests.cfg (correct model, RequestsAnswered; 2 backends x 1 session)"
+tlc liveness-requests LoadBalancerLivenessRequests.cfg "$TLC_WORKERS" -lncheck final
+expect_ok liveness-requests
+echo "   OK: no error. $(stats liveness-requests)"
 
 # --- 3. retry off -------------------------------------------------------
 echo "== LoadBalancerBuggy.cfg (retry off)"
@@ -185,28 +205,39 @@ echo "   OK: RetryCoversDialFailure violated by a first-attempt dial error -> 50
 echo "      before: ${pre#/\\ }"
 echo "      after:  ${post#/\\ }, ${last_rsp#/\\ }"
 if [ "$TLA_FULL" = 1 ]; then
-    tlc buggy-others "$(gencfg buggy-others none FALSE TypeOK "$(without RetryCoversDialFailure)")" "$TLC_WORKERS"
+    tlc buggy-others "$(gencfg buggy-others none FALSE "$invariants" "$(without RetryCoversDialFailure)")" "$TLC_WORKERS"
     expect_ok buggy-others
     echo "   OK (full): the other three safety properties hold with retry off. $(stats buggy-others)"
 fi
 
 # --- 4. mutations: each violates its target -----------------------------
 echo "== mutations"
-for m in anytarget:AffinityHolds routedown:NeverRouteToDown brokenok:NeverCompleteOnDead; do
+for m in anytarget:AffinityHolds routedown:NeverRouteToDown brokenok:NeverCompleteOnDead \
+         panicabove:NeverRouteToDown panicall:NeverRouteToUnadmitted nopanic:PanicRoutesToOwner; do
     bug=${m%%:*} target=${m#*:}
     tlc "mut-$bug" "$(gencfg "mut-$bug" "$bug" TRUE TypeOK "$target")" 1
     expect_violation "mut-$bug" "$target"
     echo "   OK: Bug=$bug violates $target ($(stats "mut-$bug"))"
     if [ "$TLA_FULL" = 1 ]; then
-        tlc "mut-$bug-others" "$(gencfg "mut-$bug-others" "$bug" TRUE TypeOK "$(without "$target")")" "$TLC_WORKERS"
+        tlc "mut-$bug-others" "$(gencfg "mut-$bug-others" "$bug" TRUE "$invariants" "$(without "$target")")" "$TLC_WORKERS"
         expect_ok "mut-$bug-others"
         echo "   OK (full): Bug=$bug violates nothing else ($(stats "mut-$bug-others"))"
     fi
 done
+# keepadm: Readdress keeps adm, so a re-addressed backend stays admitted
+# without a single probe; the ghost upSinceAddr catches it.
+tlc mut-keepadm "$(gencfg mut-keepadm keepadm TRUE "TypeOK AdmittedImpliesUp" "")" 1
+expect_violation mut-keepadm AdmittedImpliesUp
+echo "   OK: Bug=keepadm violates AdmittedImpliesUp ($(stats mut-keepadm))"
+if [ "$TLA_FULL" = 1 ]; then
+    tlc mut-keepadm-others "$(gencfg mut-keepadm-others keepadm TRUE "TypeOK RoutableAdmitted" "$safety")" "$TLC_WORKERS"
+    expect_ok mut-keepadm-others
+    echo "   OK (full): Bug=keepadm violates nothing else ($(stats mut-keepadm-others))"
+fi
 # Liveness: without weak fairness on Probe, a prober may stop delivering
 # results, so a crashed backend can stay UP forever. Periodic liveness
 # checking (no -lncheck final) finds the lasso early.
-tlc mut-noprobefair "$(gencfg mut-noprobefair none TRUE TypeOK CrashDetected SpecNoProbeFairness 1)" "$TLC_WORKERS"
+tlc mut-noprobefair "$(gencfg mut-noprobefair none TRUE TypeOK CrashDetected SpecNoProbeFairness crash)" "$TLC_WORKERS"
 expect_liveness_violation mut-noprobefair
 echo "   OK: no Probe fairness violates CrashDetected ($(stats mut-noprobefair))"
 
@@ -214,7 +245,8 @@ echo "   OK: no Probe fairness violates CrashDetected ($(stats mut-noprobefair))
 echo "== witnesses (each must be violated)"
 for w in W1_DeadButSuspectState W2_StaleProbeOK W3_RetryDispatched W4_RetrySucceeded \
          W5_CrashMidFlight W6_DialAfterDownState W7_PassiveDown W8_StragglerState \
-         W9_FailedOverState W10_Failback W11_NoBackendState W12_SecondDialError; do
+         W9_FailedOverState W10_Failback W11_NoBackendState W12_SecondDialError \
+         W13_PanicDispatch W14_PanicDispatchAlive W15_AdmissionReset; do
     if [[ "$w" == *State ]]; then
         cfg=$(gencfg "$w" none TRUE "$w" "")
     else

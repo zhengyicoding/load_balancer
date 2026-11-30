@@ -65,7 +65,7 @@ stateDiagram-v2
 - When a state changes, the writer stores `cur.WithHealth(states)`. That is a new snapshot sharing the same `Backends` slice (and so the same per-backend handlers) and the same `Ring` pointer. A change only to counters doesn't swap anything. `/debug/backends` on the metrics listener serves the published states as JSON.
 
 **Selection.**
-- `HashRing.Select` starts at the key's point and walks `Ring.Next` (next distinct owner clockwise) until it finds a routable owner. The walk is bounded by `Ring.Len()`, and if `NumRoutable() == 0` it returns 503 immediately.
+- `HashRing.Select` starts at the key's point and walks `Ring.Next` (next distinct owner clockwise) until it finds a *selectable* owner: routable, or in panic mode (M8.5, below) any admitted backend. The walk is bounded by `Ring.Len()`, and if `NumSelectable() == 0` it returns 503 immediately.
 - A key whose owner is routable never moves.
 - A key whose owner is DOWN or RECOVERING goes to the next routable backend clockwise, and goes back when the owner returns to UP.
 
@@ -102,6 +102,9 @@ All collectors live in `internal/metrics` and are served from the LB's own regis
 | `lb_backend_up` | gauge `{backend}` | `1` when the published state is routable (UP or SUSPECT), else `0`. It comes from `pool.State.Routable()`, the same single source as routing and the TLA+ `NeverRouteToDown`. |
 | `lb_backend_state` | gauge `{backend}` | The numeric `pool.State`: 0=UP, 1=SUSPECT, 2=DOWN, 3=RECOVERING. It separates SUSPECT from UP, which `lb_backend_up` deliberately does not. |
 | `lb_backend_state_transitions_total` | counter `{backend,from,to}` | +1 per state change, from `Checker.OnTransition` on the writer goroutine, after the new snapshot is stored. |
+| `lb_panic_mode` | gauge | (M8.5) `1` while the published snapshot is in panic mode, else `0`. Set by `Checker.OnPanic` after the store. |
+| `lb_panic_entries_total` | counter | (M8.5) Times the LB entered panic mode. |
+| `lb_panic_seconds_total` | counter | (M8.5) Time in panic mode: closed episodes plus the open one up to the scrape (a `CounterFunc`), so a `/metrics` diff gives the exact time in panic over a window, which a 5 s scrape of the flapping gauge can't. |
 | `lb_failovers_total` | counter | Requests whose initial Select skipped the key's ring owner (or, for round robin, the rotation's slot) because it was **not routable**. This is a routing-level event driven by the health view, before any attempt is made. |
 | `lb_retries_total` | counter | Second attempts actually **dispatched** after a dial-phase error on the first attempt. This is a request-level event driven by a real failure. A retry that finds no second backend is not counted (it is the `{<first>,502}` case above). One request can count in both counters. |
 | `lb_passive_reports_dropped_total` | counter | `Checker.Dropped()`: passive reports dropped because the 1024-slot channel was full. |
@@ -210,10 +213,10 @@ Measured numbers live only in `docs/RESULTS.md`.
 
 ## TLA+ model (M7)
 
-`tla/LoadBalancer.tla` models the routing, health and retry logic. `tla/MCLoadBalancer.tla` sets up the TLC models: safety, mutations and witnesses run on **3 backends × 3 sessions**, and liveness on **3 backends × 1 session** (see "Why liveness runs on one session" below). `make tla` (`tla/tlc.sh`) downloads a pinned, SHA-256-checked `tla2tools.jar` to `bin/` (gitignored, never committed) and runs every check below. Any unexpected outcome fails the target.
+`tla/LoadBalancer.tla` models the routing, health and retry logic. `tla/MCLoadBalancer.tla` sets up the TLC models: safety, mutations and witnesses run on **3 backends × 3 sessions**, and liveness on smaller models: `CrashDetected` on **1 backend with no requests**, `RequestsAnswered` on **2 backends × 1 session** (see "Why liveness runs on small models" below). `make tla` (`tla/tlc.sh`) downloads a pinned, SHA-256-checked `tla2tools.jar` to `bin/` (gitignored, never committed) and runs every check below. Any unexpected outcome fails the target.
 
 **What "never routes to a failed server" means.** The LB cannot know about a crash instantly. Between a `docker kill` and the second failed probe, the backend is dead but its view is UP or SUSPECT, and requests are still dispatched to it. (Witness `W1_DeadButSuspectState` shows TLC reaching that state.) So the claim is proven as two invariants, and docs and resume text must use this framing:
-- **`NeverRouteToDown`**: a request is only dispatched (by `Select` or `Retry`) to a backend whose view is UP or SUSPECT, from the snapshot it read.
+- **`NeverRouteToDown`**: a request is only dispatched (by `Select` or `Retry`) to a backend whose view is UP or SUSPECT, from the snapshot it read, **unless panic mode (M8.5) held in that snapshot**, and then only to an admitted backend. Panic mode deliberately routes to DOWN backends, so the claim always carries this exception.
 - **`NeverCompleteOnDead`**: no request completes successfully on a dead backend, or on a connection a crash severed, even if the backend has restarted since. It fails instead, and a dial failure is retried.
 
 **Actions and the Go code they model.**
@@ -222,41 +225,53 @@ Measured numbers live only in `docs/RESULTS.md`.
 |---|---|
 | `Crash(b)` / `Recover(b)` | `docker kill` / restart. A crash severs every request already sent to `b` (phase `broken`). |
 | `ProbeSample(b)` | `probeLoop` got a 2xx. The result is delivered later and may be stale (`W2_StaleProbeOK`). At most one outstanding per backend (one prober, unbuffered channel). |
-| `Probe(b)` | `Checker.handleProbe` → `health.Step(ProbeOK \| ProbeFail)` → `publish` (`Snapshot.WithHealth`). A failed probe can arrive at any time, also from a live backend (timeout, non-2xx). |
+| `Probe(b)` | `Checker.handleProbe` → `health.Step(ProbeOK \| ProbeFail)` → `publish` (`Snapshot.WithHealthAdmitted`). Reaching UP sets `adm` (`Tracker.Admitted`); nothing else clears it. A failed probe can arrive at any time, also from a live backend (timeout, non-2xx). |
 | `PassiveFail(b)` | `Checker.ReportFailure` → `Step(PassiveFail)`. Enabled at any time for any backend: late, dropped and 5xx-from-live reports are all covered. |
 | `Expire(b)` | The oldest passive failure ages out of the 5 s window. |
-| `Route(s, i)` | `Handler.ServeHTTP`: `pool.Load` + `HashRing.Select`. `rt` = method in `retry.methods` and `ContentLength == 0`. |
+| `Readdress(b)` | (M8.5) `Checker.applyMembership` for same ID + new addr: new tracker (RECOVERING, counters cleared, `adm` and the ghost `upSinceAddr` FALSE), new prober generation (`probeOK` cleared), the new host up or not. |
+| `Route(s, i)` | `Handler.ServeHTTP`: `pool.Load` + `HashRing.Select`. Selectable = `SelSet(view, adm)`: routable, or every admitted backend when `Panic(view, adm)` (`pool.PanicMode`, `Snapshot.Selectable`). `rt` = method in `retry.methods` and `ContentLength == 0`. |
 | `Dial(i)` | Transport dial. Dead backend → `isDialError`; `ErrorHandler` sets `aw.retry` if the attempt is retryable, else 502. |
-| `Retry(i)` | The `aw.retry` branch: reload the snapshot, `HashRing.Retry` (next routable owner, skipping the failed one). The second attempt is never retryable. |
+| `Retry(i)` | The `aw.retry` branch: reload the snapshot, `HashRing.Retry` (next routable owner, skipping the failed one; in panic with none, the next admitted one). The second attempt is never retryable. |
 | `Complete(i)` | `ModifyResponse` (200), or `ErrorHandler` for an error on an established connection: 502, never retried. |
 
-`health.Step` is transcribed row by row (`StepProbeOK`, `StepProbeFail`, `StepPassive`) with the thresholds from `internal/health/state.go` (2 failed probes, 3 good probes, 3 passive failures). `Routable == {"UP", "SUSPECT"}` is `pool.State.Routable`. Initial view is UP (static backends, even if dead) or RECOVERING (added by discovery).
+`health.Step` is transcribed row by row (`StepProbeOK`, `StepProbeFail`, `StepPassive`) with the thresholds from `internal/health/state.go` (2 failed probes, 3 good probes, 3 passive failures). `Routable == {"UP", "SUSPECT"}` is `pool.State.Routable`. Initial view is UP (static backends, even if dead, admitted) or RECOVERING (added by discovery, not admitted). `PanicPct` is `health.panic_threshold` in percent (50 in every model; the "panic off" run uses 0).
 
 **Abstractions.**
 - **The ring is a fixed preference order per session** (`Pref[s]`: the owners `walk` visits clockwise from the key). s1 and s2 share an owner but fail over to different backends, as keys on different vnodes of one owner do. Ring construction and hashing are tested in Go (`internal/hashring`), not here.
 - **`assignment` is the operator `Target(s)`**, not a variable. The Go selector keeps no per-session state: a session's backend is a pure function of the health snapshot. A variable would model state the LB doesn't have.
 - **No time.** Probes, passive reports and window expiry can happen in any order. That over-approximates every timing the real system can produce.
 - **One request slot** (`MaxInflight = 1`) in the checked model. Requests don't interact with each other except through passive reports, and `PassiveFail` is already enabled for any backend at any time, so a second slot adds no new health behaviour, only states.
-- Membership changes (M6) are not modelled. They go through the same single writer and start backends RECOVERING, which `Init` covers.
+- Membership changes (M6) are modelled only as re-addressing (`Readdress`, M8.5). Adds and removes go through the same single writer and start backends RECOVERING, which `Init` covers.
+- **`Readdress` severs** a request already sent to the old host (phase `sent` → `broken`, like `Crash`). In Go that request finishes on the old host. The model over-approximates: it can only produce more 502s, never a success Go can't. A request still in `dial` dials the new host.
 
 **Properties.** All safety properties are action properties (`[][A]_vars`): they look at one step, so the model needs no history variable.
 - `NeverRouteToDown`, `NeverCompleteOnDead` (above).
 - `AffinityHolds`: (1) a first attempt goes to `Target(s)`; (2) a session's assignment changes only if its assigned backend became unroutable, or a backend earlier in `Pref[s]` became routable again (failback to the ring owner). In particular, if the assigned backend stays UP, the session keeps routing to it.
 - `RetryCoversDialFailure`: a retryable request whose first attempt failed to dial reaches the client as an error only if no other backend was routable in the view the retry read. This is what retry buys, and what `LoadBalancerBuggy.cfg` breaks.
+- (M8.5) `NeverRouteToUnadmitted`: no dispatch ever goes to a backend that has not been UP since it was added or re-addressed (SPEC §4.4), panic mode included.
+- (M8.5) `PanicRoutesToOwner`: while panic holds, a first attempt goes to the session's first admitted backend in `Pref[s]`, whatever its health.
+- (M8.5) Invariants `RoutableAdmitted` (every routable backend is admitted) and `AdmittedImpliesUp` (`adm[b] ⇒ upSinceAddr[b]`). `upSinceAddr` is a ghost with the same meaning as `adm` but its own update lines. `NeverRouteToUnadmitted` is stated over `adm`, so a model that forgot to clear `adm` on `Readdress` would still satisfy it; the ghost is what catches that (`keepadm`). In the correct model the ghost always equals `adm`, so it adds no states.
 - Liveness, under weak fairness for the probers and the request phases (ticker loops with timeouts; `dial_timeout` / `response_header_timeout`), none for the environment: `CrashDetected` (a crashed backend is eventually DOWN, unless it comes back first) and `RequestsAnswered`.
 
-**Why liveness runs on one session.** Liveness on the full 3 × 3 model did not finish: TLC's first periodic liveness check of the 30.8M-node behaviour graph (states × property tableau) ran for over 40 minutes without a result, and that check repeats during the search. Liveness therefore runs on `LoadBalancerLiveness.cfg` (3 backends, 1 session, `-lncheck final`, which checks once on the complete graph). That is sound for both properties, for two reasons:
-1. **Requests never write health state.** `Route`, `Dial`, `Retry` and `Complete` leave `alive`, `view`, `cnt` and `probeOK` unchanged, and the health actions' enabledness and effects don't read `inflight`. `PassiveFail` is already enabled for every backend at all times, whether or not a request failed. So every model, with any number of sessions (even zero), has the same set of behaviours projected onto the health variables. The fairness conditions on `ProbeSample` and `Probe` also mention only health variables. `CrashDetected` only talks about `alive` and `view`, so it holds with 3 sessions iff it holds with 1.
-2. **Requests don't interact.** A request's next step is always enabled whatever its session or the health state (`Dial` in phase `dial`, `Retry` in `retry`, `Complete` in `sent`/`broken`), and each request reaches an answer in at most four of its own steps (dial, retry, dial, complete). The session only decides *which* backend is targeted, never *whether* the request can move. With weak fairness on those three actions, `RequestsAnswered` holds for every session, so one session covers them all. (With `MaxInflight = 1` there is no second request in either model; the "One request slot" abstraction above explains why a second slot adds no behaviour.)
+**Why liveness runs on small models (M8.5).** Liveness on the full 3 × 3 model did not finish in M7: TLC's first periodic liveness check of the 30.8M-node behaviour graph (states × property tableau) ran for over 40 minutes without a result. M7 ran it on 3 backends × 1 session instead (25m35s), and M8.5's extra variables would have made that longer. Each liveness property now runs on the smallest model that is sound for it, with `-lncheck final` (one check on the complete graph):
+- **`CrashDetected` on 1 backend with no requests** (`LoadBalancerLivenessCrash.cfg`: `MCBackends1`, no sessions, `MaxInflight = 0`).
+- **`RequestsAnswered` on 2 backends × 1 session** (`LoadBalancerLivenessRequests.cfg`).
+
+That is sound for three reasons:
+1. **Requests never write health state.** `Route`, `Dial`, `Retry` and `Complete` leave `alive`, `view`, `cnt`, `adm`, `upSinceAddr` and `probeOK` unchanged, and the health and environment actions' enabledness and their effects on those variables don't read `inflight` (`Crash` and `Readdress` change `inflight`, but not depending on it). `PassiveFail` is already enabled for every backend at all times, whether or not a request failed. So a model with any number of sessions or request slots, including none, has the same behaviours projected onto the health variables.
+2. **Backends' health never reads another backend's health.** Every health and environment action for `b` (`Crash`, `Recover`, `ProbeSample`, `Probe`, `PassiveFail`, `Expire`, `Readdress`) is enabled by, reads and writes only `b`'s components of the health variables (in Go: one tracker per backend, `health.Step` on that tracker only). Panic mode reads every backend's view, but only selection uses it, which is request behaviour (reason 1). Projected onto `b`'s components, any other backend's step is a stutter. The fairness conditions are per backend (`WF_vars(ProbeSample(b))`, `WF_vars(Probe(b))`). For a dead backend that is not DOWN, every `Probe(b)` step changes `view[b]` (a failed probe from UP/SUSPECT/RECOVERING always moves it), so the fair `Probe(b)` steps that `CrashDetected` relies on are the same in the 1-backend model as in the 3-backend one. `CrashDetected` is a conjunction over backends of a property of that backend's `alive` and `view` alone, so it holds for N backends iff it holds for one. The liveness mutation (`SpecNoProbeFairness`) runs on the same 1-backend model.
+3. **Requests don't interact, and their progress doesn't depend on health.** A request's next step is always enabled whatever its session or the health state (`Dial` in phase `dial`, `Retry` in `retry`, `Complete` in `sent`/`broken`), and each request reaches an answer in at most four of its own steps (dial, retry, dial, complete). Sessions and backends only decide *which* backend is targeted, never *whether* the request can move. With weak fairness on those three actions, `RequestsAnswered` holds for any session and backend count. Two backends (not one) keep every request path reachable, including a retry dispatched to a second backend and that second dial failing. One session covers them all. (With `MaxInflight = 1` there is no second request in either model; the "One request slot" abstraction above explains why a second slot adds no behaviour.)
 The session count matters only for `AffinityHolds`, `RetryCoversDialFailure` and the failover/failback witnesses, which all run on 3 × 3.
 
 **Proving the checks check something.** `make tla` runs four groups. Every mutation and witness cfg checks only its target property, so TLC stops at the first counterexample:
-1. `LoadBalancer.cfg` (3 × 3): every safety property holds. `LoadBalancerLiveness.cfg` (3 × 1): both liveness properties hold.
+1. `LoadBalancer.cfg` (3 × 3): every safety property holds. `LoadBalancerLivenessCrash.cfg` (1 backend, no requests): `CrashDetected` holds. `LoadBalancerLivenessRequests.cfg` (2 × 1): `RequestsAnswered` holds.
 2. `LoadBalancerBuggy.cfg` (retry disabled, 3 × 3): TLC must report `RetryCoversDialFailure` violated, and the script checks the counterexample ends with a first-attempt, retryable dial error answered 502.
-3. Mutations. Safety (`Bug` constant, 3 × 3): `anytarget` (route to any routable backend), `routedown` (selection treats DOWN as routable), `brokenok` (200 on a severed connection). Each must make TLC report its target property violated (`AffinityHolds`, `NeverRouteToDown`, `NeverCompleteOnDead`). Liveness (3 × 1): `SpecNoProbeFairness` drops weak fairness on `Probe`, so a prober may stop delivering results, and TLC must report `CrashDetected` violated. This shows the liveness properties have teeth too. TLC doesn't name the liveness property it found violated, so that run checks `CrashDetected` alone.
-4. Witnesses (3 × 3) `W1`–`W12`: each says an interesting situation never happens (dead but SUSPECT, stale probe, retry succeeded, crash mid-flight, straggler, failover, failback, no backend at all, second dial error, ...), and TLC must find a trace for each. This shows the model reaches the corners the invariants are about.
+3. Mutations. Safety (`Bug` constant, 3 × 3): `anytarget` (route to any selectable backend), `routedown` (selection treats DOWN as routable), `brokenok` (200 on a severed connection), and from M8.5 `panicabove` (panic with one more routable backend than the threshold allows), `panicall` (panic over unadmitted backends too), `nopanic` (selection ignores panic), `keepadm` (`Readdress` keeps `adm`). Each must make TLC report its target property violated (`AffinityHolds`, `NeverRouteToDown`, `NeverCompleteOnDead`, `NeverRouteToDown`, `NeverRouteToUnadmitted`, `PanicRoutesToOwner`, `AdmittedImpliesUp`). Liveness (1 backend, no requests): `SpecNoProbeFairness` drops weak fairness on `Probe`, so a prober may stop delivering results, and TLC must report `CrashDetected` violated. This shows the liveness properties have teeth too. TLC doesn't name the liveness property it found violated, so that run checks `CrashDetected` alone.
+4. Witnesses (3 × 3) `W1`–`W15`: each says an interesting situation never happens (dead but SUSPECT, stale probe, retry succeeded, crash mid-flight, straggler, failover, failback, no backend at all, second dial error, and from M8.5 a dispatch to a DOWN backend in panic, a dispatch to a DOWN backend that is alive (the cascade case), an admission reset), and TLC must find a trace for each. This shows the model reaches the corners the invariants are about. `W14` is stated as a dispatch, not as "200 while DOWN": a straggler dispatched while UP can complete after its backend went DOWN without any panic.
 
-`make tla-full` (slow) additionally checks that retry-off and each safety mutation violate *nothing but* their target: four more full 3 × 3 safety searches with the other three safety properties, each of which must report no error.
+Also in group 1 (M8.5): the correct safety model with `PanicPct = 0`, where `Panic` is never true and the properties reduce to the M7 ones.
+
+`make tla-full` (slow) additionally checks that retry-off and each safety mutation violate *nothing but* their target: a full 3 × 3 safety search per mutation with the other safety properties, each of which must report no error.
 
 `make tla` prints each run's wall time and the total. State counts and run times live only in `docs/RESULTS.md`.
 
@@ -273,5 +288,40 @@ The session count matters only for `AffinityHolds`, `RetryCoversDialFailure` and
 - **One window for everything.** Each run is one continuous attack of warmup + duration. The measured window starts at the host time of the first LB `/metrics` snapshot. The vegeta results, the `docker stats` samples and the exact `/metrics` diff (routing-decision buckets, per-backend `lb_requests_total`) all use that boundary. The Prometheus bucket is queried at end + 5 s over `[duration]`, so its first sample falls after the warmup.
 - **Flags (`bench/loadstat`).** `GENERATOR-LIMITED`: achieved send rate (requests in window / window length) < 99% of the target, or vegeta's max CPU ≥ 90% of its cpuset. `NOT-SUSTAINED`: any error, or throughput < 99% of the target; the evidence lists every role at ≥ 90% of its cpuset and the VM total. Flagged runs are excluded from LB results, and rates are never lowered silently.
 - **Persistent connections only.** vegeta (keep-alive on by default) and the LB→backend `http.Transport` (keep-alives, `max_idle_conns_per_host` 100) both reuse connections. The numbers describe a persistent-connection workload. Per-connection setup cost (a new TCP connection per request) is not measured.
+
+Measured numbers live only in `docs/RESULTS.md`.
+
+## Panic mode (M8.5)
+
+**Why.** At 15k rps in M8, the CPU-saturated LB's probes missed their 300 ms timeout. Every healthy backend went DOWN, and the LB answered 503 with no backend routable while all five backends were fine. When most of the pool looks unhealthy at once, the health view is more likely wrong than the pool. Envoy's answer is a panic threshold: route as if every host were healthy.
+
+**Rule.**
+- A backend is **admitted** once it has been UP since it was added. Static backends start UP, so they start admitted. A backend added or re-addressed by discovery starts RECOVERING and unadmitted, and is admitted on its first UP (`Tracker.Admitted`, set by `health.Step`; a new address gets a new tracker). Entering DOWN keeps it.
+- The snapshot is in **panic** when `routable × 10000 < threshold_bp × admitted` and `admitted > 0` (`pool.PanicMode`, integers, so exactly at the threshold is not panic). The threshold is `health.panic_threshold`, default 0.5; 0 disables panic.
+- In panic, **selection uses every admitted backend, ignoring health**: a key goes to its ring owner whatever its state. A backend that has never been UP is never used, so a cold start (nothing admitted) still answers the fast 503 and SPEC §4.4 holds. The denominator is the admitted count, so adding unadmitted backends never triggers panic.
+- **Zero routable is panic too.** That *was* the M8 cascade. The cost is that when every backend really is dead, the client gets a 502 after a dial error and a retry (up to 2 × `dial_timeout`; refused and DNS errors are fast) instead of an immediate 503.
+- **Retry in panic prefers a routable backend** (next routable clockwise, else next admitted). The first attempt just failed to dial, so the health view is the best evidence available. In a genuine majority outage this sends the retry to a live survivor instead of another dead backend.
+- No hysteresis (as in Envoy). Flapping shows in `lb_panic_entries_total` and the log.
+
+**Where it lives.** Panic is a property of the snapshot, computed when the checker builds it (`WithHealthAdmitted`), together with a precomputed `sel` slice (admitted if panic, else routable). The request path reads `Snapshot.Selectable(i)` instead of `Routable(i)`, which is the same cost; `Select` still allocates nothing. The checker compares the previous and new snapshot's `Panic()` after each store and, on an edge, logs one line (`health: entering panic mode: 2 of 5 admitted backends routable (< 50%); ...` / `leaving panic mode`) and calls `OnPanic` (metrics).
+
+**Load shedding (not implemented, decided in M8.5).** A max in-flight limit with a fast 503 would keep LB CPU below saturation, so probes would stop timing out and latency would stay bounded. It also rejects requests that panic mode alone might serve, needs a limit tuned to the machine (the laptop's would not carry to the t3.small), and adding both at once would make the 15k before/after unattributable. It is a design note for M9/M10.
+
+**Acceptance runs.** `bench/load.sh` takes `LB_CONFIG`. `deploy/docker/lb/lb.panic-off.yaml` is `lb.yaml` with `panic_threshold: 0` (a config test enforces that nothing else differs), so the before/after runs the same binary and isolates the feature. The banner prints `panic=`, and load.sh checks it against the config. Each LB run also saves the LB log of its window (`lb.log`), and `bench/loadstat` reports the LB-side counts over the window: `lb_requests_total` by code and the `none` 503s, time in panic and entries, retries, failovers, dropped passive reports, and state transitions per backend. `bench/failover.sh` fails if `lb_panic_entries_total` changes during the single-kill series (4 of 5 routable is above 50%).
+
+## Soak test (M8.5)
+
+`bench/soak.sh` (`make soak-test`) runs 5000 rps for 30 min (`SOAK_DURATION`) through the LB on the M8 pinned setup, with fresh containers, to decide whether the heap and RSS growth seen across M8 reps is a leak.
+- Every 30 s (`SAMPLE_EVERY`), the raw `/metrics` is saved. The last sample is 1 s before the end, so every sample is under load.
+- Heap profiles (`?gc=1`, in-use after a GC) and goroutine profiles are taken 60 s in and 10 s before the end, and diffed with `go tool pprof -diff_base` (`inuse_space`, `inuse_objects`, goroutines).
+- vegeta's results are streamed as CSV into `bench/soakstat`, never written as CSV (about 9M requests).
+
+**Verdict (`bench/soakstat`, fixed before the first soak).** The samples are split into halves, `[0, D/2]` and `[D/2, D]`. Each series gets an OLS slope per half with a 95% CI (Student t, n−2), the ratio slope2/slope1, and r2 = slope2 × D/2 / median of the second half.
+- A series is **growing** if slope2's CI lower bound is > 0 and r2 > 5%.
+- **INCONCLUSIVE** if the run was not sustained (any error, or throughput < 99% of the rate) or the LB entered panic.
+- **LEAK** if heap in use or goroutines are growing. The leak is then identified from the heap and goroutine diffs, fixed, and the soak rerun before/after.
+- **INCONCLUSIVE** if only RSS and/or open fds grow: those can be the scavenger, fragmentation or connections, which these series can't attribute.
+- **PLATEAU** otherwise: settling, not a leak.
+- Growth below 5% of the level per half run can't be flagged; the verdict states that limit. It is stated "at 5k rps": a plateau there does not rule out growth at higher concurrency (at 10k the goroutine and fd counts were far higher).
 
 Measured numbers live only in `docs/RESULTS.md`.

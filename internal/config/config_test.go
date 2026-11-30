@@ -68,6 +68,11 @@ backends:
 		{"health zero timeout", "health: {timeout: 0s}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.timeout"},
 		{"health negative jitter", "health: {jitter: -0.1}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.jitter"},
 		{"health jitter one", "health: {jitter: 1}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.jitter"},
+		{"panic threshold zero (off)", "health: {panic_threshold: 0}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"panic threshold one", "health: {panic_threshold: 1}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
+		{"panic threshold negative", "health: {panic_threshold: -0.1}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.panic_threshold"},
+		{"panic threshold above one", "health: {panic_threshold: 1.01}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.panic_threshold"},
+		{"panic threshold NaN", "health: {panic_threshold: .nan}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.panic_threshold"},
 		{"health path no slash", "health: {path: healthz}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "health.path"},
 		{"unknown health field", "health: {rise: 3}\nbackends:\n  - {id: a, addr: 'h:1'}\n", "rise"},
 		{"retry disabled", "retry: {enabled: false}\nbackends:\n  - {id: a, addr: 'h:1'}\n", ""},
@@ -138,6 +143,7 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 		{"health interval default", cfg.Health.Interval, 500 * time.Millisecond},
 		{"health timeout default", cfg.Health.Timeout, 300 * time.Millisecond},
 		{"health jitter default", cfg.Health.Jitter, 0.1},
+		{"health panic threshold default", cfg.Health.PanicThreshold, 0.5},
 		{"health path default", cfg.Health.Path, "/healthz"},
 		{"retry enabled default", cfg.Retry.Enabled, true},
 		{"retry methods default", strings.Join(cfg.Retry.Methods, ","), "GET,HEAD,PUT,DELETE,OPTIONS"},
@@ -275,12 +281,33 @@ func TestRetryOffControlMatchesCompose(t *testing.T) {
 	}
 }
 
+// TestPanicOffControlMatchesCompose: the M8.5 overload control config must
+// differ from the compose config only in health.panic_threshold (0 = off).
+func TestPanicOffControlMatchesCompose(t *testing.T) {
+	normal, err := Load(filepath.Join("..", "..", "deploy", "docker", "lb", "lb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	off, err := Load(filepath.Join("..", "..", "deploy", "docker", "lb", "lb.panic-off.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normal.Health.PanicThreshold != 0.5 || off.Health.PanicThreshold != 0 {
+		t.Fatalf("health.panic_threshold: lb.yaml=%v lb.panic-off.yaml=%v, want 0.5/0", normal.Health.PanicThreshold, off.Health.PanicThreshold)
+	}
+	off.Health.PanicThreshold = normal.Health.PanicThreshold
+	if !reflect.DeepEqual(normal, off) {
+		t.Errorf("lb.panic-off.yaml differs from lb.yaml beyond health.panic_threshold:\n%+v\n%+v", normal, off)
+	}
+}
+
 // TestShippedConfigsLoad: every config file in the repo parses and validates.
 func TestShippedConfigsLoad(t *testing.T) {
 	for _, p := range []string{
 		filepath.Join("..", "..", "lb.example.yaml"),
 		filepath.Join("..", "..", "deploy", "docker", "lb", "lb.yaml"),
 		filepath.Join("..", "..", "deploy", "docker", "lb", "lb.retry-off.yaml"),
+		filepath.Join("..", "..", "deploy", "docker", "lb", "lb.panic-off.yaml"),
 	} {
 		t.Run(filepath.Base(p), func(t *testing.T) {
 			cfg, err := Load(p)

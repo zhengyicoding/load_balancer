@@ -36,7 +36,11 @@
 # Env:   RATES DURATION WARMUP REPS COOLDOWN KEYS TARGETS HOST_COMPARE
 #        HOST_COMPARE_RATE PROFILE PROFILE_RATE PROFILE_AT PROFILE_SECONDS
 #        T3_PREVIEW T3_CPUSET T3_RATE VEGETA_CPUSET LB_CPUSET BACKEND_CPUSET
-#        PROM_CPUSET VEGETA_VERSION LABEL LB_GOGC
+#        PROM_CPUSET VEGETA_VERSION LABEL LB_GOGC LB_CONFIG
+#
+# LB_CONFIG picks the LB config in deploy/docker/lb/ (default lb.yaml). M8.5
+# uses LB_CONFIG=lb.panic-off.yaml as the panic-off control; the banner must
+# show the config's panic threshold.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -63,7 +67,7 @@ export LB_CPUSET=${LB_CPUSET:-3-5}
 export BACKEND_CPUSET=${BACKEND_CPUSET:-6-8}
 export PROM_CPUSET=${PROM_CPUSET:-9}
 export VEGETA_VERSION=${VEGETA_VERSION:-v12.12.0} # pinned; never in go.mod
-export LB_CONFIG=lb.yaml
+export LB_CONFIG=${LB_CONFIG:-lb.yaml}
 export LB_CONFIG_DIR=./lb # the tracked configs (bench/discovery.sh uses a scratch copy)
 PROM_URL=${PROM_URL:-http://localhost:9090}
 METRICS_URL=${METRICS_URL:-http://127.0.0.1:9100/metrics}
@@ -169,14 +173,28 @@ wait_prom_scrape() {
 	done
 }
 
-# Checks the LB banner: GOMAXPROCS must equal the size of the LB's cpuset, and
-# pprof must be on when PROFILE=1. Prints the banner.
+# The panic threshold in deploy/docker/lb/$LB_CONFIG, as the LB banner prints
+# it (%g): "0.5", "0". Missing means the default, 0.5.
+want_panic() {
+	local v
+	v=$(sed -n 's/^[[:space:]]*panic_threshold:[[:space:]]*\([0-9.]*\).*/\1/p' "deploy/docker/lb/$LB_CONFIG" | head -1)
+	awk -v v="${v:-0.5}" 'BEGIN { printf "%g\n", v }'
+}
+
+# Checks the LB banner: GOMAXPROCS must equal the size of the LB's cpuset, the
+# panic threshold must match $LB_CONFIG, and pprof must be on when PROFILE=1.
+# Prints the banner.
 check_banner() {
-	local want=$1 banner got
+	local want=$1 banner got panic
 	banner=$("${COMPOSE[@]}" logs --no-log-prefix lb | grep 'lb listening' | tail -1)
 	got=$(echo "$banner" | sed -n 's/.*gomaxprocs=\([0-9]*\).*/\1/p')
 	if [ "$got" != "$want" ]; then
 		echo "LB gomaxprocs=$got, want $want (cpuset $LB_CPUSET): '$banner'" >&2
+		return 1
+	fi
+	panic=$(echo "$banner" | sed -n 's/.* panic=\([0-9.]*\).*/\1/p')
+	if [ "$panic" != "$(want_panic)" ]; then
+		echo "LB panic=$panic, want $(want_panic) from deploy/docker/lb/$LB_CONFIG: '$banner'" >&2
 		return 1
 	fi
 	if [ "$PROFILE" = 1 ]; then
@@ -204,6 +222,7 @@ echo "Prometheus scraped the LB at $first_scrape"
 {
 	echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	echo "commit=$(git rev-parse HEAD) dirty=$([ -n "$(git status --porcelain)" ] && echo yes || echo no)"
+	echo "lb_config=$LB_CONFIG panic_threshold=$(want_panic)"
 	echo "label=$LABEL lb_gogc=$LB_GOGC rates=$RATES duration=${DURATION}s warmup=${WARMUP}s reps=$REPS cooldown=${COOLDOWN}s keys=$KEYS targets=$TARGETS"
 	echo "host_compare=$HOST_COMPARE@$HOST_COMPARE_RATE profile=$PROFILE@$PROFILE_RATE(at ${PROFILE_AT}s for ${PROFILE_SECONDS}s) t3_preview=$T3_PREVIEW@$T3_RATE(cpuset $T3_CPUSET)"
 	echo "cpusets: vegeta=$VEGETA_CPUSET lb=$LB_CPUSET backends=$BACKEND_CPUSET prometheus=$PROM_CPUSET (Docker VM vCPUs; macOS schedules them across physical P- and E-cores)"
@@ -271,6 +290,9 @@ run_one() {
 	t_end=$(now)
 	if [ "$target" = lb ]; then
 		curl -fsS "$METRICS_URL" >"$dir/metrics-end.txt"
+		# LB log lines of the run (panic enter/leave, health transitions),
+		# with Docker's timestamps.
+		"${COMPOSE[@]}" logs --no-log-prefix --timestamps --since "$(awk -v t="$host_start" 'BEGIN { printf "%d", t - 1 }')" lb >"$dir/lb.log" 2>&1 || true
 	fi
 	[ -n "$ppid" ] && wait "$ppid"
 	sleep 2 # one sample after load

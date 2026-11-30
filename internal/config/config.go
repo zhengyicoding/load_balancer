@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"reflect"
@@ -58,6 +59,11 @@ type Health struct {
 	Timeout  time.Duration `yaml:"timeout"`  // per-probe timeout, < Interval
 	Jitter   float64       `yaml:"jitter"`   // each wait is Interval × (1 ± Jitter), 0 ≤ Jitter < 1
 	Path     string        `yaml:"path"`     // probe path, starts with /
+	// PanicThreshold (M8.5): when fewer than this share of the admitted
+	// backends (those that have been UP since they were added) are routable,
+	// the LB routes by the ring over every admitted backend, ignoring
+	// health, as Envoy's panic threshold does. 0 disables panic mode.
+	PanicThreshold float64 `yaml:"panic_threshold"`
 }
 
 // Retry controls the single retry on dial-phase errors.
@@ -146,6 +152,8 @@ func Default() Config {
 			Timeout:  300 * time.Millisecond,
 			Jitter:   0.1,
 			Path:     "/healthz",
+
+			PanicThreshold: 0.5,
 		},
 		Retry: Retry{
 			Enabled: true,
@@ -231,6 +239,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Health.Jitter < 0 || c.Health.Jitter >= 1 {
 		add("health.jitter must be in [0, 1), got %v", c.Health.Jitter)
+	}
+	if c.Health.PanicThreshold < 0 || c.Health.PanicThreshold > 1 || math.IsNaN(c.Health.PanicThreshold) {
+		add("health.panic_threshold must be in [0, 1], got %v", c.Health.PanicThreshold)
 	}
 	if !strings.HasPrefix(c.Health.Path, "/") {
 		add("health.path %q must start with /", c.Health.Path)

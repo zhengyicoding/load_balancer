@@ -7,6 +7,7 @@ package metrics
 import (
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -111,6 +112,14 @@ type Metrics struct {
 	discLastSuccess *prometheus.GaugeVec   // {provider}
 	discChanges     prometheus.Counter
 	discBackends    prometheus.Gauge
+
+	panicMode    prometheus.Gauge
+	panicEntries prometheus.Counter
+	panicMu      sync.Mutex
+	panicOn      bool
+	panicSince   time.Time
+	panicTotal   time.Duration
+	now          func() time.Time // injected for tests
 }
 
 // Discovery failure reasons for lb_discovery_errors_total.
@@ -131,6 +140,15 @@ type deletePartialMatcher interface {
 func New(reg prometheus.Registerer) *Metrics {
 	m := &Metrics{
 		reg: reg,
+		now: time.Now,
+		panicMode: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "lb_panic_mode",
+			Help: "1 while the LB is in panic mode (fewer than health.panic_threshold of the admitted backends routable: routing over every admitted backend, ignoring health), else 0.",
+		}),
+		panicEntries: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lb_panic_entries_total",
+			Help: "Times the LB entered panic mode.",
+		}),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "lb_requests_total",
 			Help: "Client requests, by the backend that produced the response (none: no backend available) and the status code sent to the client. One per request; a retried request counts once, under the second backend.",
@@ -188,9 +206,45 @@ func New(reg prometheus.Registerer) *Metrics {
 	}
 	m.backendVecs = []deletePartialMatcher{m.requests, m.upstream, m.up, m.state, m.transitions}
 	reg.MustRegister(m.requests, m.upstream, m.up, m.state, m.transitions, m.routing, m.retries, m.failovers,
-		m.discErrors, m.discLastOK, m.discLastSuccess, m.discChanges, m.discBackends)
+		m.discErrors, m.discLastOK, m.discLastSuccess, m.discChanges, m.discBackends,
+		m.panicMode, m.panicEntries,
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "lb_panic_seconds_total",
+			Help: "Total time spent in panic mode, including the current episode up to the scrape.",
+		}, m.panicSeconds))
 	m.noBackend503 = m.requests.WithLabelValues(NoBackend, "503")
 	return m
+}
+
+// Panic records entering (on) or leaving panic mode. It has the signature of
+// health.Checker.OnPanic and runs on the checker's writer goroutine.
+func (m *Metrics) Panic(on bool, _, _ int) {
+	m.panicMu.Lock()
+	defer m.panicMu.Unlock()
+	if on == m.panicOn {
+		return
+	}
+	t := m.now()
+	if on {
+		m.panicSince = t
+		m.panicEntries.Inc()
+		m.panicMode.Set(1)
+	} else {
+		m.panicTotal += t.Sub(m.panicSince)
+		m.panicMode.Set(0)
+	}
+	m.panicOn = on
+}
+
+// panicSeconds is lb_panic_seconds_total: closed episodes plus the open one.
+func (m *Metrics) panicSeconds() float64 {
+	m.panicMu.Lock()
+	defer m.panicMu.Unlock()
+	d := m.panicTotal
+	if m.panicOn {
+		d += m.now().Sub(m.panicSince)
+	}
+	return d.Seconds()
 }
 
 // Routing is the lb_routing_decision_seconds histogram.

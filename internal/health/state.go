@@ -40,6 +40,11 @@ func (e Event) String() string {
 // transition. It is a plain value: Step returns a new one.
 type Tracker struct {
 	State pool.State
+	// Admitted: the backend has been UP since this tracker was created, i.e.
+	// since the backend was added or re-addressed (M8.5). Only admitted
+	// backends may be used in panic mode. Step sets it on reaching UP and
+	// never clears it; a new address gets a new tracker.
+	Admitted bool
 
 	fails int // consecutive failed probes while UP or SUSPECT
 	oks   int // consecutive good probes while RECOVERING
@@ -54,7 +59,8 @@ type Tracker struct {
 // NewTracker returns a tracker in state s with clear counters. Static backends
 // start UP; backends added by discovery start RECOVERING and need upAfter good
 // probes before they are routable.
-func NewTracker(s pool.State) Tracker { return Tracker{State: s} }
+// A static backend (UP) starts admitted.
+func NewTracker(s pool.State) Tracker { return Tracker{State: s, Admitted: s == pool.Up} }
 
 // Step applies ev, which happened at now, to t and returns the result. It is a
 // pure function: no I/O and no clock reads.
@@ -90,11 +96,11 @@ func Step(t Tracker, ev Event, now time.Time) Tracker {
 		case pool.Up, pool.Suspect:
 			t.fails++
 			if t.fails >= downAfter {
-				return down()
+				return down(t)
 			}
 			t.State = pool.Suspect
 		case pool.Recovering:
-			return down()
+			return down(t)
 		}
 	case PassiveFail:
 		switch t.State {
@@ -105,12 +111,16 @@ func Step(t Tracker, ev Event, now time.Time) Tracker {
 				t.n++
 			}
 			if t.n == passiveN && now.Sub(t.passive[t.head]) <= passiveWindow {
-				return down()
+				return down(t)
 			}
 			t.State = pool.Suspect
 		}
 	}
+	if t.State == pool.Up {
+		t.Admitted = true
+	}
 	return t
 }
 
-func down() Tracker { return Tracker{State: pool.Down} }
+// down clears every counter; admission is kept.
+func down(t Tracker) Tracker { return Tracker{State: pool.Down, Admitted: t.Admitted} }

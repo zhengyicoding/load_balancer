@@ -39,6 +39,8 @@ func main() {
 		VNodes:  cfg.Routing.VNodes,
 		Report:  func(id string) { checker.ReportFailure(id) },
 		Metrics: m,
+
+		PanicThreshold: cfg.Health.PanicThreshold,
 	}
 	// build is the only way snapshots with new membership are made: at
 	// startup here, and afterwards by the checker for discovery updates.
@@ -57,6 +59,7 @@ func main() {
 	checker.OnAdd = m.SetState
 	checker.OnRemove = m.ForgetBackend
 	checker.OnMembership = m.MembershipChanged
+	checker.OnPanic = m.Panic
 	checker.OnRejected = func(error) { m.DiscoveryError(cfg.Discovery.Provider, metrics.ReasonBuild) }
 	m.RegisterDropped(checker.Dropped)
 
@@ -106,9 +109,9 @@ func main() {
 
 	// gomaxprocs is logged so load tests can check it matches the container's
 	// cpuset (the runtime derives it from the CPU affinity mask).
-	log.Printf("lb listening on %s (metrics on %s) with %d backends (selector=%s vnodes=%d debug=%v probe=%s/%s retry=%v discovery=%s/%s pprof=%v gomaxprocs=%d)",
+	log.Printf("lb listening on %s (metrics on %s) with %d backends (selector=%s vnodes=%d debug=%v probe=%s/%s retry=%v panic=%g discovery=%s/%s pprof=%v gomaxprocs=%d)",
 		ln.Addr(), mln.Addr(), len(cfg.Backends), cfg.Routing.Selector, cfg.Routing.VNodes, cfg.Debug,
-		cfg.Health.Interval, cfg.Health.Timeout, cfg.Retry.Enabled, cfg.Discovery.Provider, cfg.Discovery.Interval,
+		cfg.Health.Interval, cfg.Health.Timeout, cfg.Retry.Enabled, cfg.Health.PanicThreshold, cfg.Discovery.Provider, cfg.Discovery.Interval,
 		cfg.PProf, runtime.GOMAXPROCS(0))
 	err = proxy.Serve(ctx, ln, handler, cfg.Proxy.ShutdownTimeout)
 	cancel()

@@ -53,6 +53,8 @@ type Options struct {
 	// Metrics receives each backend's request and upstream metrics. If nil, a
 	// private registry is used and nothing is exported.
 	Metrics *metrics.Metrics
+	// PanicThreshold is health.panic_threshold (M8.5); 0 disables panic mode.
+	PanicThreshold float64
 }
 
 // discardMetrics returns m, or Metrics on a throwaway registry if m is nil, so
@@ -94,13 +96,13 @@ func NewSnapshot(backends []config.Backend, tr http.RoundTripper, opts Options) 
 	if len(ids) == 0 {
 		// EC2 discovery before its first non-empty sweep: no ring, and every
 		// request gets the LB's own 503.
-		return pool.NewSnapshot(nil, nil), nil
+		return pool.NewSnapshot(nil, nil).WithPanicThreshold(opts.PanicThreshold), nil
 	}
 	ring, err := hashring.New(ids, opts.VNodes)
 	if err != nil {
 		return nil, err
 	}
-	return pool.NewSnapshot(built, ring), nil
+	return pool.NewSnapshot(built, ring).WithPanicThreshold(opts.PanicThreshold), nil
 }
 
 // newBackendProxy builds backend id's ReverseProxy. lb_requests_total is

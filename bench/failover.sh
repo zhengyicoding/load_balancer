@@ -11,6 +11,10 @@
 #                                      disabled). It must report failures; zero
 #                                      means the measurement is broken.
 # Env:   RETRY RUNS RATE DURATION KILL_AFTER KEYS MAX_DOWNTIME POLL_INTERVAL VEGETA_VERSION
+#
+# M8.5: one backend of 5 down leaves 4 of 5 routable, above the 50% panic
+# threshold, so the LB must never enter panic mode during the series:
+# lb_panic_entries_total must not change. Checked in both modes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,6 +29,7 @@ POLL_INTERVAL=${POLL_INTERVAL:-10ms} # /debug/backends poll interval for detecti
 VEGETA_VERSION=${VEGETA_VERSION:-v12.12.0} # pinned; never in go.mod
 LB_URL=${LB_URL:-http://localhost:8080}
 STATUS_URL=${STATUS_URL:-http://127.0.0.1:9100/debug/backends}
+METRICS_URL=${METRICS_URL:-http://127.0.0.1:9100/metrics}
 COMPOSE=(docker compose -f deploy/docker/docker-compose.yml)
 export LB_CONFIG_DIR=./lb # the tracked configs (bench/discovery.sh uses a scratch copy)
 NBACKENDS=5
@@ -64,7 +69,7 @@ echo "==> starting compose environment (RETRY=$RETRY, LB_CONFIG=$LB_CONFIG)"
 # container would silently turn the control into a normal run, or vice versa.
 banner=$("${COMPOSE[@]}" logs --no-log-prefix lb | grep 'lb listening' | tail -1)
 case "$banner" in
-*"retry=$want_retry)"*) echo "LB: $banner" ;;
+*"retry=$want_retry "*) echo "LB: $banner" ;;
 *)
 	echo "LB is not running with retry=$want_retry: '$banner'" >&2
 	exit 1
@@ -102,6 +107,8 @@ done
 } | tee "$OUT/env.txt"
 
 : >"$OUT/runs.jsonl"
+wait_all_up
+panic_start=$(curl -fsS "$METRICS_URL" | awk '$1 == "lb_panic_entries_total" { print $2; found = 1 } END { if (!found) print "missing" }')
 for ((i = 1; i <= RUNS; i++)); do
 	n=$(((i - 1) % NBACKENDS + 1))
 	svc=backend$n
@@ -143,6 +150,16 @@ for ((i = 1; i <= RUNS; i++)); do
 	"${COMPOSE[@]}" start "$svc" >/dev/null
 done
 wait_all_up
+
+panic_entries() {
+	curl -fsS "$METRICS_URL" | awk '$1 == "lb_panic_entries_total" { print $2; found = 1 } END { if (!found) print "missing" }'
+}
+panic_end=$(panic_entries)
+echo "lb_panic_entries_total: $panic_start before the first kill, $panic_end after the last run" | tee "$OUT/panic.txt"
+if [ "$panic_start" = missing ] || [ "$panic_end" != "$panic_start" ]; then
+	echo "panic mode entered during single-backend kills (or metric missing): $panic_start -> $panic_end" >&2
+	exit 1
+fi
 
 echo
 echo "==> summary (raw results in $OUT)"

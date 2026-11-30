@@ -362,3 +362,60 @@ func TestRunAndSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestLBCounters(t *testing.T) {
+	const start = `lb_requests_total{backend="b1",code="200"} 100
+lb_requests_total{backend="none",code="503"} 4
+lb_backend_state_transitions_total{backend="b1",from="UP",to="SUSPECT"} 1
+lb_panic_entries_total 1
+lb_panic_seconds_total 2.5
+lb_panic_mode 0
+lb_retries_total 3
+lb_failovers_total 0
+lb_passive_reports_dropped_total 0
+`
+	const end = `lb_requests_total{backend="b1",code="200"} 1100
+lb_requests_total{backend="b1",code="502"} 7
+lb_requests_total{backend="none",code="503"} 10
+lb_backend_state_transitions_total{backend="b1",from="UP",to="SUSPECT"} 3
+lb_backend_state_transitions_total{backend="b2",from="SUSPECT",to="DOWN"} 2
+lb_panic_entries_total 4
+lb_panic_seconds_total 10
+lb_panic_mode 1
+lb_retries_total 5
+lb_failovers_total 9
+lb_passive_reports_dropped_total 11
+`
+	parse := func(s string) []promSample {
+		ss, err := parseExposition(strings.NewReader(s))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ss
+	}
+	c := lbCounters(parse(start), parse(end))
+	tests := []struct {
+		name      string
+		got, want any
+	}{
+		{"codes", countsText(c.Codes), "200=1000 502=7 503=6"},
+		{"no backend", countsText(c.NoBackend), "503=6"},
+		{"transitions", transitionsText(c.Transitions), "total 4 b1[UP>SUSPECT=2] b2[SUSPECT>DOWN=2]"},
+		{"panic entries", c.PanicEntries, 3.0},
+		{"panic seconds", c.PanicSeconds, 7.5},
+		{"panic mode end", c.PanicModeEnd, 1.0},
+		{"has panic", c.HasPanic, true},
+		{"retries", c.Retries, 2.0},
+		{"failovers", c.Failovers, 9.0},
+		{"dropped", c.PassiveDropped, 11.0},
+	}
+	for _, tt := range tests {
+		if tt.got != tt.want {
+			t.Errorf("%s = %v, want %v", tt.name, tt.got, tt.want)
+		}
+	}
+	// An M8 LB without the panic metrics.
+	if c := lbCounters(nil, parse(`lb_retries_total 1`)); c.HasPanic || countsText(c.Codes) != "none" {
+		t.Errorf("pre-M8.5 metrics: HasPanic %v, codes %s", c.HasPanic, countsText(c.Codes))
+	}
+}

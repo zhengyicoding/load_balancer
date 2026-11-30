@@ -17,6 +17,7 @@ health: # active probes; thresholds (2 fails → DOWN, 3 OKs → UP, 3 passive i
   timeout: 300ms # must be < interval
   jitter: 0.1 # 0 ≤ jitter < 1
   path: /healthz
+  panic_threshold: 0.5 # < this share of admitted (ever-UP) backends routable -> route over all admitted, ignoring health; 0 = off
 retry: # one retry on dial errors (refused, dial timeout, DNS), only for these methods and bodyless requests
   enabled: true
   methods: [GET, HEAD, PUT, DELETE, OPTIONS]

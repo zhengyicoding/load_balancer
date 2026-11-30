@@ -2,7 +2,7 @@
 STATICCHECK_VERSION ?= v0.7.0
 VEGETA_VERSION ?= v12.12.0
 
-.PHONY: build test bench lint up down tla tla-full failover-test metrics-test discovery-test load-test tf-plan
+.PHONY: build test bench lint up down tla tla-full failover-test metrics-test discovery-test load-test soak-test tf-plan
 
 build:
 	go build -o bin/ ./cmd/...
@@ -53,6 +53,11 @@ discovery-test:
 # vegeta in a container on the compose network, containers pinned to VM vCPUs.
 load-test:
 	VEGETA_VERSION=$(VEGETA_VERSION) bench/load.sh
+
+# M8.5: 5k rps for 30 min on the pinned setup; leak verdict from the LB's
+# goroutines, heap, fds and RSS (SOAK_DURATION=180 for a sanity run).
+soak-test:
+	VEGETA_VERSION=$(VEGETA_VERSION) bench/soak.sh
 
 tf-plan:
 	@echo "make tf-plan: not implemented until M9" >&2; exit 1
