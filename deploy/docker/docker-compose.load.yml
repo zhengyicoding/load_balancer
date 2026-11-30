@@ -14,6 +14,8 @@ x-backend-pin: &backend-pin
 services:
   lb:
     cpuset: "${LB_CPUSET:-3-5}"
+    environment:
+      GOGC: "${LB_GOGC:-100}" # 100 = Go's default; diagnostics only (go_gc_gogc_percent shows it)
   backend1: *backend-pin
   backend2: *backend-pin
   backend3: *backend-pin

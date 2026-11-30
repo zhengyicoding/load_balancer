@@ -4,7 +4,7 @@ Every number here is recorded with the exact command, commit hash, machine, and 
 
 ## Environment (M3 runs)
 
-M4 failover runs, M5 metrics runs, M6 discovery runs and the M7 TLC run have their own environment blocks under [M4: failover](#m4-failover), [M5: metrics](#m5-metrics), [M6: discovery](#m6-discovery) and [M7: TLA+ model checking](#m7-tla-model-checking).
+M4 failover runs, M5 metrics runs, M6 discovery runs, the M7 TLC run and the M8 load tests have their own environment blocks under [M4: failover](#m4-failover), [M5: metrics](#m5-metrics), [M6: discovery](#m6-discovery), [M7: TLA+ model checking](#m7-tla-model-checking) and [M8: load testing](#m8-load-testing).
 
 | | |
 |---|---|
@@ -39,7 +39,7 @@ Environment commands: `git rev-parse HEAD`, `go version`, `sysctl -n machdep.cpu
 | Failover control, retry off: detection | median 74.982 ms, max 124.980 ms | same | `282bc6c` | Apple M1 Pro | 2026-11-25 |
 | Routing decision p99 (`lb_routing_decision_seconds`, Select only), 1000 rps, N=5, incl. one backend kill + restart | falls in the ≤ 2.5 µs bucket (resolution (1 µs, 2.5 µs]): steady state, full run, and exact over all 60000 requests (99.4133% ≤ 2.5 µs) | `make metrics-test` | `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
 | Metrics on the request path: allocs/op before → after M5 (`BenchmarkHandler` owner-up / owner-down / retry) | 32 → 32 / 32 → 32 / 49 → 49 | `go test -run='^$' -bench=BenchmarkHandler -benchmem -count=5 ./internal/proxy` | `b90524a` vs `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
-| `BenchmarkHandler` ns/op median, before → after M5, default GC (owner-up) | 5056.0 → 6136.0 (+1080.0); cause unproven, see M5 section | same | `b90524a` vs `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
+| `BenchmarkHandler` ns/op median, before → after M5, default GC (owner-up) | 5056.0 → 6136.0 (+1080.0); cause unproven, see M5 section and the M8 re-measurement below | same | `b90524a` vs `d7d3c8e` | Apple M1 Pro | 2026-11-25 |
 | Static hot-reload: add write → new backend in the ring (`/debug/backends`), 10 runs at 500 rps, N=5 → 6 | median 1359.9 ms, max 1985.5 ms | `make discovery-test` | `00b0cce` | Apple M1 Pro | 2026-11-25 |
 | Static hot-reload: add write → first request served by the new backend (includes 3 health probes) | median 2322.1 ms, max 2991.0 ms | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
 | Static hot-reload: remove write → backend gone from `/debug/backends` | median 1191.8 ms, max 1966.0 ms | same | `00b0cce` | Apple M1 Pro | 2026-11-25 |
@@ -51,6 +51,12 @@ Environment commands: `git rev-parse HEAD`, `go version`, `sysctl -n machdep.cpu
 | TLA+ checks have teeth: retry off, 3 safety mutations, 1 liveness mutation | each reported its target property violated (retry off: `RetryCoversDialFailure`, by a first-attempt dial error answered 502) | same | `7aa6451` | Apple M1 Pro | 2026-11-29 |
 | TLA+ non-vacuity witnesses W1–W12 | all 12 reached (traces of 2–7 states) | same | `7aa6451` | Apple M1 Pro | 2026-11-29 |
 | `make tla` wall time, end to end | 29m39s (safety 3m41s, liveness 25m35s, every other run ≤ 4 s) | same | `7aa6451` | Apple M1 Pro | 2026-11-29 |
+| Load: throughput and errors through the LB (3 vCPUs), 1k / 5k / 10k rps, 3 × 60 s each, N=5, keep-alive | target met in all 9 runs (≥ 9999.9 at 10k), 0 errors, no run flagged | `T3_PREVIEW=1 make load-test` | `b4e9aea` | Apple M1 Pro, Docker VM 10 vCPU / 7.75 GiB | 2026-11-29 |
+| Load: end-to-end p50 / p99 through the LB, median [min, max] of 3 | 1k 0.253 / 0.735 [0.667, 1.900] ms; 5k 0.260 / 0.910 [0.778, 0.934] ms; 10k 0.313 / **10.608 [6.074, 26.685]** ms (10k tail cause not established) | same | `b4e9aea` | same | 2026-11-29 |
+| Load: LB-added latency, median(lb) − median(direct-rr), p50 / p99 | 1k +0.104 / +0.246 ms; 5k +0.134 / +0.501 ms; 10k +0.184 / +10.138 ms | same | `b4e9aea` | same | 2026-11-29 |
+| Load: routing decision p99 (exact `/metrics` diff; Prometheus agrees) | ≤ 2.5 µs bucket at 1k; ≤ 1 µs bucket at 5k and 10k (all reps) | same | `b4e9aea` | same | 2026-11-29 |
+| Load: knee (separate run) | 15k: 6.9876% errors (503, LB CPU 290.5% of 300%, healthy backends marked DOWN); 20k: 54.4341% errors | `RATES="15000 20000" REPS=1 TARGETS=lb ... make load-test` | `b4e9aea` | same | 2026-11-30 |
+| `BenchmarkHandler` gap before → M5 (re-measured; median ns/op owner-up / owner-down / retry) | +737.5 / +1030.0 / +1041.5; with `GOGC=off` +233.5 (owner-up, noisy); GC cycles +7.5%; narrowed to GC side effect + ~190 ns metric work, not proven | see M8 section | `b90524a` vs `d7d3c8e` | Apple M1 Pro | 2026-11-30 |
 
 How to read these numbers:
 
@@ -387,7 +393,7 @@ go test -run='^$' -bench=BenchmarkRequestPath -benchmem -count=5 ./internal/metr
 How to read these numbers:
 
 - **Zero new allocations.** allocs/op is identical in every mode. B/op rose by 1 byte per request with no new allocation. This is most likely the pooled `attemptWriter` gaining a pointer field: it is reallocated only when the `sync.Pool` is cleared at GC, so its cost averages out to under 1 byte per request.
-- **The time cost is not explained.** The added work costs about 190 ns per request when measured alone. The full-path benchmark is 829–1080 ns slower (median) at default GC and 421 ns slower at `GOGC=400`. A gap that shrinks when GC runs less often suggests a GC effect of this benchmark's very small heap, but that is **unproven** (open item in CLAUDE.md, to profile in M8).
+- **The time cost is not explained.** The added work costs about 190 ns per request when measured alone. The full-path benchmark is 829–1080 ns slower (median) at default GC and 421 ns slower at `GOGC=400`. A gap that shrinks when GC runs less often suggests a GC effect of this benchmark's very small heap, but that is **unproven** (open item in CLAUDE.md). M8 re-measured and profiled it and narrowed it without closing it: see [M8: `BenchmarkHandler` before and after M5](#benchmarkhandler-before-and-after-m5-the-m5-open-item).
 - These ns/op figures come from an in-process microbenchmark with a stub upstream. They are not LB latency and must not be quoted as such.
 
 ### Raw output: `make metrics-test`
@@ -966,3 +972,225 @@ tla/tlc.sh
    total (make tla)             29m39s
 make tla: all checks passed (logs in tla/states/log/)
 ```
+
+## M8: load testing
+
+### Environment (M8 runs)
+
+| | |
+|---|---|
+| Commit | `b4e9aeacf3ea82ae1d9f15e89200a588fd73378f` ("M8: load testing"), clean tree (`dirty=no`) for the main series and the knee run. The two 10k diagnostics ran on the same commit with an uncommitted 7-line change (`dirty=yes`) that only adds the `LABEL` and `LB_GOGC` knobs to `bench/load.sh` and `docker-compose.load.yml`. `LB_GOGC` defaults to 100 (Go's default), and `go_gc_gogc_percent` in each run's `/metrics` confirms the value used. |
+| Machine | Apple M1 Pro, `hw.ncpu` 10 (8 P-cores + 2 E-cores, `hw.perflevel0/1.physicalcpu`), 17179869184 bytes RAM (16 GiB) |
+| OS | macOS 26.6.2 (build 25G83) |
+| Docker | Docker version 29.9.3, build 5457199; Docker Desktop 4.100.1 (247138); VM: 10 CPUs (`docker info .NCPU`), 8319438848 bytes (7.75 GiB, `.MemTotal`), kernel 7.0.14-linuxkit |
+| CPU pinning | `deploy/docker/docker-compose.load.yml`: vegeta `0-2`, LB `3-5`, backend1–6 `6-8` (shared), Prometheus `9`, checked with `docker inspect .HostConfig.CpusetCpus`. LB banner `gomaxprocs=3` (`=2` for the t3 preview). **These are Docker VM vCPUs. macOS schedules the VM's vCPU threads across physical P-cores and E-cores, so "3 vCPUs" is not 3 dedicated physical cores.** `dockerd` and the VM's own processes are not pinned. |
+| Load generator | vegeta v12.12.0, built in `bench/vegeta/Dockerfile` (image `lb-vegeta:v12.12.0`, Go 1.25.14 linux/arm64), run as a container on the compose network |
+| Other | Go 1.25.5 darwin/arm64 (host tools, benchmarks), Prometheus `prom/prometheus:v3.5.0` scraping `lb:9100` every 5 s, LB config `deploy/docker/lb/lb.yaml` (N=5, vnodes 150, retry on, `pprof: true`) |
+| Dates (UTC) | 2026-11-29. Main series 23:20:17 → 00:07:36 (into 2026-11-30); knee 00:07:53 → 00:13:26; GOGC=400 diagnostic 00:15:33 → 00:17:40; `BenchmarkHandler` profiling from 00:18:00 (after `make down`); control diagnostic 00:21:24 → 00:23:28 |
+
+Commands, from the repo root, in this order:
+
+```
+T3_PREVIEW=1 make load-test                                                        # main series + host comparison + profile + t3 preview
+RATES="15000 20000" REPS=1 TARGETS=lb HOST_COMPARE=0 PROFILE=0 T3_PREVIEW=0 make load-test   # knee (separate, labelled)
+LABEL=diag-gogc400 LB_GOGC=400 RATES=10000 REPS=1 TARGETS=lb HOST_COMPARE=0 PROFILE=0 T3_PREVIEW=0 make load-test
+make down; # then the BenchmarkHandler commands listed in that section below
+LABEL=diag-control-gogc100 LB_GOGC=100 RATES=10000 REPS=1 TARGETS=lb HOST_COMPARE=0 PROFILE=0 T3_PREVIEW=0 make load-test
+```
+
+Raw output: `bench/out/load-20261129T232017Z` (main), `load-20261130T000753Z` (knee), `load-20261130T001533Z` (GOGC=400), `load-20261130T002124Z` (control). Each run directory holds `meta.json`, `attack.bin`, `results.csv`, `vegeta-report.txt`, `stats.txt`, `metrics-start.txt`/`metrics-end.txt`, `prom-buckets.json`, `prom-routing.txt`, `row.json`/`row.txt`.
+
+### Method
+
+Set out in ARCHITECTURE.md "Load testing and profiling (M8)". In short:
+- **No port forwarding in the path.** vegeta runs inside the Docker VM and targets `lb:8080` directly.
+- **Fresh containers.** Each series starts with `down` + `up`, and load waits for Prometheus' first scrape of the LB.
+- **Targets.** `lb` is the LB. `direct-rr` sends key i to backend((i mod 5)+1) round-robin, with no LB; it is the baseline. `direct-single` sends every key to backend1 and is shown for context only.
+- **Order.** `for rep { for rate { for target } }`, 3 reps.
+- **Run shape.** Each run is one 70 s attack: 10 s warmup (dropped) + 60 s measured, followed by 15 s of cooldown.
+- **Traffic.** GETs only, `X-Session-Id` over 10,000 fixed keys (`k00000`–`k09999`), the same keys for every target.
+- **Latency.** p50/p99/max are exact nearest-rank values over every request in the window, as vegeta measures them (send → response).
+- **Rates.** The achieved rate is requests sent in the window / 60 s.
+- **Routing decision.** p99 is reported as the histogram bucket it falls in. The exact value comes from the LB `/metrics` diff over the window; the Prometheus value from `increase(...[60s])` at end + 5 s.
+- **Flags.** `GENERATOR-LIMITED`: achieved rate < 99% of target, or vegeta's max CPU ≥ 90% of its cpuset. `NOT-SUSTAINED`: any error, or throughput < 99% of target. Flagged runs are excluded from LB results.
+
+**Scope of every number in this section:**
+- **Persistent connections only.** vegeta (keep-alive) and the LB→backend `http.Transport` (keep-alive, `max_idle_conns_per_host` 100) both reuse connections. The numbers describe a persistent-connection workload. Per-connection setup cost (a new TCP connection per request) is not measured.
+- **Shared laptop.** One machine runs everything; the cpusets are VM vCPUs, as described above.
+- **Small workload.** 5 backends; GETs with no body; tiny responses (about 33 bytes, `cmd/backend` echo).
+
+### Results: main series (3 reps per cell, median [min, max])
+
+All 30 runs (27 main + host comparison, profile, t3 preview) had **0 errors**, were **unflagged**, and achieved 99.99–100.00% of the target rate.
+
+| Rate | Target | Throughput (req/s) | p50 ms | p99 ms | max ms | LB CPU max / 300% |
+|---|---|---|---|---|---|---|
+| 1000 | lb | 1000.0 [1000.0, 1000.0] | 0.253 [0.250, 0.302] | 0.735 [0.667, 1.900] | 45.141 [6.329, 57.159] | 25–39% |
+| 1000 | direct-rr | 1000.0 | 0.149 [0.140, 0.155] | 0.489 [0.478, 0.516] | 9.492 [7.436, 21.780] | – |
+| 1000 | direct-single | 1000.0 | 0.130 [0.128, 0.130] | 0.369 [0.360, 0.395] | 4.833 [3.755, 7.891] | – |
+| 5000 | lb | 5000.0 [5000.0, 5000.0] | 0.260 [0.257, 0.265] | 0.910 [0.778, 0.934] | 66.629 [8.178, 96.365] | 101–112% |
+| 5000 | direct-rr | 5000.0 | 0.127 [0.126, 0.133] | 0.409 [0.360, 0.450] | 10.331 [5.431, 19.547] | – |
+| 5000 | direct-single | 5000.0 | 0.128 [0.127, 0.128] | 0.556 [0.389, 0.608] | 18.741 [9.980, 35.451] | – |
+| 10000 | lb | 10000.0 [9999.9, 10000.0] | 0.313 [0.312, 0.315] | **10.608 [6.074, 26.685]** | 149.032 [87.507, 314.846] | 196–222% |
+| 10000 | direct-rr | 10000.0 | 0.129 [0.127, 0.138] | 0.470 [0.423, 0.919] | 33.196 [15.340, 54.438] | – |
+| 10000 | direct-single | 10000.0 [9999.9, 10000.0] | 0.125 [0.124, 0.128] | 0.622 [0.491, 1.342] | 34.490 [23.968, 61.558] | – |
+
+**LB-added latency** = median(lb) − median(direct-rr). This is a difference of percentiles, not a percentile of per-request differences:
+
+| Rate | p50 | p99 |
+|---|---|---|
+| 1000 | +0.104 ms (0.253 − 0.149) | +0.246 ms (0.735 − 0.489) |
+| 5000 | +0.134 ms (0.260 − 0.127) | +0.501 ms (0.910 − 0.409) |
+| 10000 | +0.184 ms (0.313 − 0.129) | +10.138 ms (10.608 − 0.470); the 10k LB tail, see below |
+
+**Routing decision p99** (`lb_routing_decision_seconds`, `Select` only), exact from the `/metrics` diff of each run's window, with Prometheus agreeing on the same bucket in every run:
+
+| Rate | Bucket (all 3 reps) | Share ≤ bucket bound, per rep |
+|---|---|---|
+| 1000 | **≤ 2.5 µs** (resolution (1 µs, 2.5 µs]) | 99.6669% / 99.3253% / 99.6083% |
+| 5000 | **≤ 1 µs** (resolution (0, 1 µs]) | 99.4367% / 99.4760% / 99.4932% |
+| 10000 | **≤ 1 µs** (resolution (0, 1 µs]) | 99.4412% / 99.4709% / 99.4070% |
+
+The p99 bucket is lower at 5k and 10k than at 1k. That was observed; the cause was not investigated. Quote it as "routing decision p99 ≤ 2.5 µs (histogram bucket) at 1k–10k rps over 5 backends", never as end-to-end latency.
+
+**Spread across backends** (`lb_requests_total` diff, healthy runs): 10,000 fixed keys on a fixed ring map the same way in every run. Shares were b1 20.97%, b2 18.75%, b3 17.46%, b4 22.70%, b5 20.17% (for example, 10k r1: 125808 / 112477 / 104745 / 136198 / 121000). Max/min was 1.300 in every healthy LB run, and `none` (no routable backend) was 0. This is the ring's imbalance for these 5 IDs at 150 vnodes. direct-rr was exactly 1.000.
+
+**Container CPU** (max over the measured window, from `docker stats` about every 2 s): vegeta peaked at 157% of its 300% (10k), backends at 142% of 300%, and the VM container total at 522% of 1000%. No role reached 90% of its cpuset in any main-series run.
+
+### Results: labelled extra runs (1 rep each; not part of the main series)
+
+| Run | Throughput | p50 ms | p99 ms | max ms | LB CPU max | Note |
+|---|---|---|---|---|---|---|
+| host-compare, 5000 rps, vegeta on macOS → `localhost:8080` | 5000.0 | 0.473 | 2.394 | 23.432 | 115 / 300% | **Through Docker Desktop's port forwarding: not an LB result.** p50 is 0.213 ms above the in-network LB median (0.260) at the same rate. |
+| t3-preview, 5000 rps, LB on 2 vCPUs (`3-4`, `gomaxprocs=2`) | 5000.0 | 0.256 | 1.254 | 48.558 | 85 / 200% (median 77.0%) | Preview of an M9 t3.small; **not an M9 result** (different CPU, burst credits, network) |
+| profile, 5000 rps, with a 30 s CPU profile running | 5000.0 | 0.272 | 4.821 | 138.722 | 109 / 300% | Latency includes profiling overhead; used only for the profile below |
+
+### Results: knee (separate run, LB only, 1 rep, fresh containers)
+
+| Rate | Achieved | Throughput | Errors | p50 ms | p99 ms | LB CPU max / median | Flags |
+|---|---|---|---|---|---|---|---|
+| 15000 | 14765.6 | 13729.7 | **6.9876%** (61906, all 503) | 0.379 | 923.998 | 290.5 / 195.7% of 300% | GENERATOR-LIMITED, NOT-SUSTAINED |
+| 20000 | 12833.1 | 5845.5 | **54.4341%** (412992 × 503, 6142 × 502) | 179.645 | 1858.613 | 302.5 / 217.1% of 300% | GENERATOR-LIMITED, NOT-SUSTAINED |
+
+**What saturated:** the LB's CPU. It reached 290.5% and 302.5% of its 3 vCPUs, while the backends peaked at 164% and 172% of theirs.
+
+**Cascade:** the saturated LB then marked healthy backends DOWN. In the 15k window, every backend went UP→SUSPECT→DOWN→RECOVERING→UP twice (`lb_backend_state_transitions_total` diff: 2 per transition per backend). Every 503 is `backend="none"`, meaning no backend was routable. The likely mechanism is that probes from an overloaded LB miss their 300 ms timeout; this is inferred, not measured directly. At 20k there were also 2460 retries and 1239 dropped passive reports. The LB has no load shedding or admission control, so past saturation it fails broadly rather than degrading gracefully.
+
+**Why the generator flag:** vegeta was not CPU-bound (max 249% and 264% of 300%). It fell behind because responses slowed, its worker pool grew (memory 3.3 GB and 5.3 GB), and the send rate dropped. So the flag here follows from LB saturation rather than a weak generator.
+
+**Knee:** on this setup the knee lies between 10k (sustained, 0 errors, but with the unstable p99 below) and 15k (not sustained). It was not narrowed further. Stated as "the LB on 3 vCPUs sustained 10,000 rps with 0 errors and failed at 15,000 rps (CPU-saturated)", it must carry the 10k p99 range.
+
+### The 10k LB p99 (6.074 / 10.608 / 26.685 ms): investigation
+
+**Report it as median 10.608 ms, range [6.074, 26.685] ms, over 3 reps.** Never quote the best rep.
+
+1. **Same reps, without the LB.** direct-rr at 10k had p99 0.919 / 0.470 / 0.423 ms. Its slow requests also come in bursts, but far fewer. Requests slower than 5 ms in the 60 s window:
+
+   | Rep (start UTC) | lb > 5 ms | seconds with any | top-3 seconds' share | direct-rr > 5 ms | seconds | top-3 share |
+   |---|---|---|---|---|---|---|
+   | r1 (23:29:33 / 23:31:20) | 6645 (1.107%) | 45 | 59.5% | 1835 (0.306%) | 15 | 88.1% |
+   | r2 (23:43:45 / 23:45:31) | 8697 (1.450%) | 47 | 81.4% | 175 (0.029%) | 5 | 97.1% |
+   | r3 (23:57:51 / 23:59:39) | 11696 (1.949%) | 47 | 73.4% | 293 (0.049%) | 10 | 91.5% |
+
+   The LB tail is concentrated in a few seconds: the largest is 7068 requests over 5 ms in r3's second +22, about 70% of that second's traffic. The LB's tail grew with each rep, while direct-rr's did not (its r1 was the worst).
+2. **CPU around the bursts** (`docker stats`, about every 2 s). There was no rise in LB or backend CPU before a burst. In the sample just after one, the LB, the backends and vegeta all spiked together (r3 +22.6 s: LB 222%, backends 142%, vegeta 157%, total 522%, against about 160 / 106 / 113 / 380% at steady state). That is queued work being caught up after a stall. At 2 s resolution these samples can't show where the stall began. Backend CPU never exceeded 142% of 300%.
+3. **Stop-the-world GC pauses: ruled out as the primary cause.** Per window (`go_gc_duration_seconds` count/sum diff): r1 had 2193 GCs and 0.363 s of total pause (mean 166 µs); r2 1731 / 0.264 s (153 µs); r3 1456 / 0.208 s (143 µs). The largest pause in the last 256 GCs (`quantile="1"`, which comes from the runtime's pause ring buffer, not the process lifetime) was 6.0 ms at the end of r1 and 0.48 ms at the end of r2 and r3. A one-second burst of 7068 slow requests needs a stall of hundreds of ms; pauses of this size can't produce it.
+4. **GC frequency: implicated, not established.** Two diagnostics (fresh LB process each, 1 rep each, clearly labelled, not part of the results above):
+
+   | Run | GOGC | GCs in window | p99 ms | > 5 ms | LB CPU max |
+   |---|---|---|---|---|---|
+   | diag-gogc400 | 400 | 881 | **0.906** | 899 (0.150%), top-3 seconds 90.0% | 153% |
+   | diag-control-gogc100 | 100 (default) | 2383 | **4.652** | 5828 (0.971%), top-3 seconds 39.7% | 169% |
+
+   With GOGC raised and the process fresh in both arms, the tail mostly went away. This is n=1 per arm.
+5. **Process age: a finding, not investigated further.** The main series used one LB process for all 27+ runs. LB process state at the start → end of each LB run, in time order:
+
+   | Run (start UTC) | goroutines | heap in use MiB | open fds | RSS MiB | GCs in window |
+   |---|---|---|---|---|---|
+   | lb 1k r1 (23:20:40) | 58→61 | 4.5→3.9 | 36→31 | 20.1→21.2 | 1138 |
+   | lb 5k r1 (23:25:01) | 327→351 | 6.9→10.0 | 206→176 | 25.3→36.8 | 2575 |
+   | lb 10k r1 (23:29:33) | 463→1019 | 8.8→19.0 | 293→510 | 30.7→63.1 | 2193 |
+   | lb 1k r2 (23:34:55) | 193→109 | 6.7→6.8 | 125→55 | 58.7→58.4 | 735 |
+   | lb 5k r2 (23:39:16) | 191→310 | 7.4→13.4 | 120→155 | 56.8→57.1 | 2254 |
+   | lb 10k r2 (23:43:45) | 418→741 | 11.2→33.3 | 271→371 | 59.6→71.4 | 1731 |
+   | lb 1k r3 (23:49:01) | 55→49 | 5.5→6.4 | 33→25 | 26.5→58.2 | 849 |
+   | lb 5k r3 (23:53:23) | 309→183 | 8.8→7.8 | 195→92 | 76.5→75.7 | 2771 |
+   | lb 10k r3 (23:57:51) | 1227→809 | 23.9→35.9 | 808→405 | 80.5→99.8 | 1456 |
+   | host-compare 5k (00:03:10) | 805→319 | 22.0→13.0 | 629→160 | 76.8→75.7 | 1150 |
+   | profile 5k (00:04:38) | 256→639 | 12.8→20.9 | 176→320 | 65.0→91.3 | 1263 |
+   | t3-preview 5k (new process, 00:06:09) | 341→342 | 6.9→10.3 | 228→171 | 25.8→31.8 | 2290 |
+   | diag-gogc400 10k (fresh) | 584→335 | 28.1→21.7 | 367→168 | 50.5→56.0 | 881 |
+   | diag-control 10k (fresh) | 912→771 | 11.7→19.7 | 582→386 | 38.5→55.6 | 2383 |
+
+   Across the three 10k reps of the long-lived process, RSS at the end grew (63.1 → 71.4 → 99.8 MiB), heap in use at the end grew (19.0 → 33.3 → 35.9 MiB), and GCs per window **fell** (2193 → 1731 → 1456). Yet p99 rose (6.074 → 10.608 → 26.685 ms). GC frequency alone therefore does not explain the order of the reps. The fresh default-GOGC control (4.652 ms) was better than all three aged reps but still had the tail. The goroutine and fd counts mostly follow open client and backend connections: vegeta opens more connections when responses slow down. They are as much an effect as a cause.
+
+**Conclusion:**
+- **Ruled out:** stop-the-world GC pauses as the primary cause.
+- **Implicated:** GC (GOGC=400 removed most of the tail in one fresh-process rep) and the age or state of the LB process (the tail grew across reps of the same process while GC frequency fell).
+- **Contributing:** environment stalls (direct-rr has bursts too, on a laptop VM whose vCPUs macOS schedules).
+- **Cause not established.** Do not attribute the 10k p99 to any single cause, and do not quote the diagnostics as results.
+
+### LB CPU profile at 5000 rps
+
+`profile-lb-5000-r1/cpu.pprof`: 30 s from `/debug/pprof/profile` during a 5k run, with 26.40 s of samples (88% of one CPU, out of the LB's 3 vCPUs). Shares are of total samples:
+
+| Where | Share |
+|---|---|
+| `net/http.(*conn).serve` (client side, cumulative) | 37.65% |
+| Syscalls: `Syscall6` flat (socket I/O; `internal/poll.(*FD).Write` 21.82% cumulative, `.Read` 6.86%) | 31.59% |
+| Scheduler: `runtime.futex` flat 17.08%, `findRunnable` 16.14% cumulative | — |
+| `ReverseProxy.ServeHTTP` (cumulative) | 13.41% |
+| GC background mark (`gcBgMarkWorker`, cumulative) | 12.69% |
+| `mallocgc` (cumulative) | 7.01% |
+| `HashRing.Select` (cumulative) | **0.15%** |
+| Prometheus `histogram.Observe` (cumulative) | **0.19%** |
+| `metrics.(*Backend).Request` (cumulative) | 0.08% |
+
+The LB's CPU goes to network syscalls, the Go scheduler, HTTP/1.1 parsing and proxying, and GC. Routing and metrics are well under 1%. Caveat: this profile is from the Linux container, so it is not affected by the macOS profiler caveat below.
+
+### `BenchmarkHandler` before and after M5 (the M5 open item)
+
+Trees: `b90524a` (before M5) with the same adapted `bench_test.go` as M5 (`Select` with 2 results, `NewHandler` with 4 parameters, nothing else changed), `d7d3c8e` (M5) and `b4e9aea` (HEAD). Test binaries were built once per tree (`go test -c ./internal/proxy`) and run on the host after `make down`, at 2026-11-30 00:18 UTC, Go 1.25.5, Apple M1 Pro. Commands (`$t` in before, m5, head; each tree is a `git archive <commit>` extract):
+
+```
+go test -c -o $t.test ./internal/proxy                       # in each tree
+# 1. timing, trees alternated, 2 passes
+./$t.test -test.run='^$' -test.bench=BenchmarkHandler -test.benchmem -test.count=5
+# 2. CPU profiles
+./$t.test -test.run='^$' -test.bench='BenchmarkHandler/owner-up' -test.benchtime=1000000x -test.cpuprofile=cpu-$t.pprof
+go tool pprof -top -nodecount=50 -diff_base=cpu-before.pprof m5.test cpu-m5.pprof
+# 3. GC off, 2 passes
+GOGC=off ./$t.test -test.run='^$' -test.bench='BenchmarkHandler/owner-up' -test.benchtime=50000x -test.benchmem -test.count=5
+# 4. GC cycles
+GODEBUG=gctrace=1 ./$t.test -test.run='^$' -test.bench='BenchmarkHandler/owner-up' -test.benchtime=1000000x 2>gctrace-$t.txt; grep -c '^gc ' gctrace-$t.txt
+```
+
+**1. The gap is still there** (2 passes × `-count=5`, trees alternated, default GC, median of 10):
+
+| Mode | before `b90524a` | M5 `d7d3c8e` | HEAD `b4e9aea` | before → M5 | M5 → HEAD |
+|---|---|---|---|---|---|
+| owner-up | 4981.5 | 5719.0 | 6149.5 | **+737.5** | +430.5 |
+| owner-down | 4859.5 | 5889.5 | 6117.0 | **+1030.0** | +227.5 |
+| retry | 6292.5 | 7334.0 | 7394.5 | **+1041.5** | +60.5 |
+
+allocs/op were identical across all three trees (32 / 32 / 49). B/op was 35953 → 35954 → 35955 (owner-up). HEAD is slower again than M5, with no new allocations; that drift (M6/M7) was not investigated.
+
+**2. With GC off, the gap shrinks to about the cost of the metric work** (`GOGC=off -benchtime=50000x`, owner-up, 2 × 5 runs): medians 3560.0 (range 2751–5369) vs 3793.5 (3012–6576), **+233.5 ns**. `BenchmarkRequestPath` (the M5 metric work alone) measured 188.6–196.9 ns. With GC off the runs are very noisy (every op takes fresh memory), so this is supporting evidence only.
+
+**3. GC cycles** (`GODEBUG=gctrace=1`, owner-up, `-benchtime=1000000x`): 11886 (before) vs 12772 (M5), +886 (+7.5%). The heap is tiny in both (`3->3->0/1 MB, 4 MB goal`, the runtime's minimum goal), so there is one GC about every 80 ops.
+
+**4. CPU profiles** (owner-up, 1M iterations): 8.86 s of samples over 5.70 s (before) vs 12.26 s over 6.51 s (M5). In `-diff_base`, the increase is almost entirely in the runtime: `usleep` +0.70 s, `pthread_cond_wait` +0.66 s, `pthread_kill` +0.57 s, `madvise` +0.39 s, `kevent` +0.27 s, `gcDrain` +0.88 s cumulative, `enlistWorker` +0.55 s cumulative. LB code (`Lookup`, `copyHeader`) is essentially unchanged. **Caveat:** these are macOS CPU profiles, and Go's SIGPROF-based profiling on macOS misattributes samples. Here `proxy.(*Handler).ServeHTTP` gets only 5–6% of the samples in a loop that does nothing but call it. Treat the runtime-heavy diff as weak evidence.
+
+**Conclusion (narrowed, not closed):**
+- About 190 ns of the gap is the metric work itself.
+- Most of the rest goes away with GC off, and comes with 7.5% more GC cycles and, per the (unreliable) macOS profile, more GC worker scheduling.
+- This supports "a GC side effect of the benchmark's tiny heap" but doesn't prove it. Why M5 causes more GC cycles at identical allocs/op is not established.
+- Pinning it down would need Linux profiles of the benchmark (e.g. inside a container); that is not done in M8.
+- None of these ns/op figures are LB latency.
+
+### How to quote M8
+
+- **Throughput.** "Sustained 10,000 rps with 0 errors through the LB on 3 vCPUs (Docker Desktop, M1 Pro laptop), 5 backends, keep-alive connections. Failed at 15,000 rps: the LB was CPU-saturated, marked healthy backends DOWN, and answered 503."
+- **Latency.** "LB-added p50 ≈ 0.10–0.18 ms at 1k–10k rps. p99 0.735 ms at 1k and 0.910 ms at 5k. At 10k, median p99 10.6 ms (range 6.1–26.7 ms over 3 reps), with a tail whose cause was not established." Never quote the best 10k rep or a diagnostic run.
+- **Routing.** "Routing decision p99 ≤ 2.5 µs (histogram bucket) at 1k–10k rps." This is not end-to-end latency.
+- **Required context.** Every quote needs the vCPU and keep-alive caveats from "Scope" above.

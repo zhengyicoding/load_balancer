@@ -36,7 +36,7 @@
 # Env:   RATES DURATION WARMUP REPS COOLDOWN KEYS TARGETS HOST_COMPARE
 #        HOST_COMPARE_RATE PROFILE PROFILE_RATE PROFILE_AT PROFILE_SECONDS
 #        T3_PREVIEW T3_CPUSET T3_RATE VEGETA_CPUSET LB_CPUSET BACKEND_CPUSET
-#        PROM_CPUSET VEGETA_VERSION
+#        PROM_CPUSET VEGETA_VERSION LABEL LB_GOGC
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -56,6 +56,8 @@ PROFILE_SECONDS=${PROFILE_SECONDS:-30}
 T3_PREVIEW=${T3_PREVIEW:-0}
 T3_CPUSET=${T3_CPUSET:-3-4}
 T3_RATE=${T3_RATE:-5000}
+LABEL=${LABEL:-main} # label of the RATES x REPS x TARGETS series (e.g. a diagnostic)
+export LB_GOGC=${LB_GOGC:-100} # GOGC for the LB (Go default 100); diagnostics only
 export VEGETA_CPUSET=${VEGETA_CPUSET:-0-2}
 export LB_CPUSET=${LB_CPUSET:-3-5}
 export BACKEND_CPUSET=${BACKEND_CPUSET:-6-8}
@@ -202,7 +204,7 @@ echo "Prometheus scraped the LB at $first_scrape"
 {
 	echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	echo "commit=$(git rev-parse HEAD) dirty=$([ -n "$(git status --porcelain)" ] && echo yes || echo no)"
-	echo "rates=$RATES duration=${DURATION}s warmup=${WARMUP}s reps=$REPS cooldown=${COOLDOWN}s keys=$KEYS targets=$TARGETS"
+	echo "label=$LABEL lb_gogc=$LB_GOGC rates=$RATES duration=${DURATION}s warmup=${WARMUP}s reps=$REPS cooldown=${COOLDOWN}s keys=$KEYS targets=$TARGETS"
 	echo "host_compare=$HOST_COMPARE@$HOST_COMPARE_RATE profile=$PROFILE@$PROFILE_RATE(at ${PROFILE_AT}s for ${PROFILE_SECONDS}s) t3_preview=$T3_PREVIEW@$T3_RATE(cpuset $T3_CPUSET)"
 	echo "cpusets: vegeta=$VEGETA_CPUSET lb=$LB_CPUSET backends=$BACKEND_CPUSET prometheus=$PROM_CPUSET (Docker VM vCPUs; macOS schedules them across physical P- and E-cores)"
 	echo "applied cpusets:"
@@ -309,7 +311,7 @@ run_one() {
 for ((rep = 1; rep <= REPS; rep++)); do
 	for rate in $RATES; do
 		for target in $TARGETS; do
-			run_one main "$target" "$rate" "$rep" container
+			run_one "$LABEL" "$target" "$rate" "$rep" container
 		done
 	done
 done

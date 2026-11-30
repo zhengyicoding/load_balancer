@@ -38,14 +38,29 @@ This is a Go (1.22+) HTTP layer-7 load balancer built milestone by milestone (M0
   - Each mutation/witness cfg checks only its target property and must report it violated (TLC stops at the first counterexample). The "violates nothing else" runs (retry-off + 3 safety mutations, each a full 3 × 3 search) are only in `make tla-full` (`TLA_FULL=1`), documented as slow.
   - Liveness mutation: `SpecNoProbeFairness` (no WF on `Probe`) must violate `CrashDetected`. TLC doesn't name violated liveness properties, so that run checks `CrashDetected` alone.
   - `assignment` is the operator `Target(s)`, not a variable: the Go selector keeps no per-session state.
+- M8 scripts committed (`b4e9aea`): `bench/load.sh` (`make load-test`), `bench/loadstat`, `bench/vegeta/Dockerfile`, `deploy/docker/docker-compose.load.yml` (cpusets), the `pprof` config flag (metrics listener only), and `gomaxprocs`/`pprof` in the LB banner. Uncommitted: the `LABEL`/`LB_GOGC` knobs used by the two diagnostics, and the RESULTS.md M8 section (numbers at `b4e9aea`).
+  - **Main series** (3 × 60 s per cell, all unflagged, 0 errors): p50/p99 through the LB were 1k 0.253 / 0.735 ms, 5k 0.260 / 0.910 ms, 10k 0.313 / 10.608 [6.074, 26.685] ms. LB-added p50 is +0.104 / +0.134 / +0.184 ms. Routing p99 falls in the ≤ 2.5 µs bucket at 1k and ≤ 1 µs at 5k and 10k.
+  - **Knee:** at 15k the LB was CPU-saturated, with 6.99% 503s.
+  - **Quoting:** M8 claims need the vCPU caveat (cpusets are Docker VM vCPUs, scheduled by macOS across P- and E-cores) and the keep-alive caveat (both hops reuse connections; per-connection setup cost is not measured). Never quote the best 10k rep, the diagnostics, or the host-compare, t3-preview or profile runs as results. RESULTS.md "How to quote M8" has the wording.
 - **Minimum Go version is 1.25.0** (`go.mod` was 1.22). `client_golang` v1.24.0 requires it; v1.25.0 needs Go 1.26 and was not used because local and CI are on 1.25.x. Don't bump `client_golang` past v1.24.x until CI's Go is raised.
 
 ## Open items
 
-- **BenchmarkHandler slowdown after M5 (investigate in M8).** At default GC, `BenchmarkHandler` (`internal/proxy/bench_test.go`) is 829–1080 ns/op slower (median, by mode) after M5, with identical allocs/op. The metric work alone (`BenchmarkRequestPath` in `internal/metrics`) is 188.6–196.9 ns/op with 0 allocs, and with less frequent GC (`GOGC=400`) the gap is 421 ns (owner-up). Figures are from RESULTS.md (`b90524a` vs `d7d3c8e`). The first pre-commit measurement was about 900 / 191 / 250 ns. The suspected cause is a GC side effect of the benchmark's small heap, but that is **unproven**. In M8, take a CPU profile before quoting end-to-end latency, and don't attribute or quote the gap until then.
+- **BenchmarkHandler slowdown after M5: narrowed in M8, not closed.** Re-measured on 2026-11-30 (`b90524a` → `d7d3c8e`, median ns/op): owner-up +737.5, owner-down +1030.0, retry +1041.5, with allocs/op identical.
+  - **Evidence:** `GOGC=off` shrinks the owner-up gap to +233.5 ns (noisy), about the cost of the metric work alone (~190 ns). GC cycles per 1M ops rose 11886 → 12772 (+7.5%) on a 4 MB-goal heap. The macOS CPU-profile diff puts the extra time in runtime GC worker scheduling and `madvise`, not LB code, but darwin profiles misattribute samples (`Handler.ServeHTTP` gets only 5–6% of samples).
+  - **Not established:** why M5 causes more GC cycles at identical allocs.
+  - **Next step if ever needed:** Linux profiles of the benchmark (e.g. in a container).
+  - **Separate, uninvestigated:** HEAD `b4e9aea` is a further +430.5 ns (owner-up) slower than M5.
+  - **Quoting:** never quote these ns/op as LB latency.
+- **10k rps LB p99 tail (M8 finding, cause not established).** Main series p99 at 10k: 6.074 / 10.608 / 26.685 ms (median 10.608), while direct-rr was 0.423–0.919 ms.
+  - **Ruled out:** stop-the-world GC pauses as the primary cause (mean 143–166 µs).
+  - **GC implicated:** one diagnostic rep in a fresh LB at `GOGC=400` had p99 0.906 ms, against 4.652 ms in a fresh default-GOGC control (n=1 each).
+  - **Process age implicated:** in the long-lived LB process, end-of-run RSS grew 63.1 → 71.4 → 99.8 MiB and GCs per window fell, yet p99 rose.
+  - **Contributing:** direct-rr also shows smaller stall bursts (laptop VM).
+  - **Quoting:** median with the full range, never the best rep. Not to be investigated further in M8. Candidates for later: GC tuning (`GOGC`/`GOMEMLIMIT`), long-lived-process effects, measuring on Linux/EC2 (M9).
+- **No load shedding.** At 15k rps the CPU-saturated LB marked all 5 healthy backends DOWN twice in 60 s and answered 503 (6.99% errors), and at 20k 54.43% errors. A design note for M9 and M10, not an M8 fix.
 
-- **`bench/metrics.sh` first-scrape wait: fixed in M8 (uncommitted).** It now waits for a Prometheus sample of `lb_routing_decision_seconds_count` newer than the LB container's start before starting load, and records it in `env.txt`. A sanity run (30 s, steady [2,14]) had the scrape 0.15 s before t0 and passed. The M5 numbers in RESULTS.md predate the fix. Rerun at defaults if the M5 numbers are ever re-quoted. It also now rejects steady windows < 10 s (`increase()` needs 2 scrapes).
-- **M8 in progress (uncommitted):** `bench/load.sh`, `bench/loadstat`, `bench/vegeta/Dockerfile`, `deploy/docker/docker-compose.load.yml`, the `pprof` config flag (metrics listener only) and `gomaxprocs` in the LB banner. Only a 10 s sanity series has been run; it is not reportable. After the user commits: the full `make load-test`, `T3_PREVIEW=1` if wanted, `BenchmarkHandler` profiling (before tree via `git archive b90524a`), then RESULTS.md. Every M8 table must state: cpusets are Docker VM vCPUs, which macOS schedules across physical P- and E-cores; keep-alive on both hops (vegeta and LB→backend), so per-connection setup cost is not measured.
+- **`bench/metrics.sh` first-scrape wait: fixed in M8 (`b4e9aea`).** It now waits for a Prometheus sample of `lb_routing_decision_seconds_count` newer than the LB container's start before starting load, and records it in `env.txt`. A sanity run (30 s, steady [2,14]) had the scrape 0.15 s before t0 and passed. The M5 numbers in RESULTS.md predate the fix. Rerun at defaults if the M5 numbers are ever re-quoted. It also now rejects steady windows < 10 s (`increase()` needs 2 scrapes).
 
 ## Commands
 
